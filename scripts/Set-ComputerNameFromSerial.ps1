@@ -1,36 +1,74 @@
 <#
-  Post-imaging rename and iCAM client configuration  (version 2)
+  Post-imaging iCAM Workstation Control Client install, rename and iCAM client configuration  (version 3)
   Run as a Deep Freeze Cloud post-imaging task (runs as SYSTEM, no domain credentials needed).
 
-  What it does
+  What it does, in this order
   1. Reads the BIOS serial number and looks it up in the table below.
-  2. On library customer PCs (Role CLIENT), points the iCAM Cafe Client and Print Client
-     at the site's admin PC (same site code, ending -201). The values are written to both
-     the 64-bit registry view and the WOW6432Node (32-bit) view, because the iCAM client
-     may be a 32-bit program.
-  3. If the iCAM client does not look installed yet, or the values do not read back
-     correctly, it registers a scheduled task (LBE-iCAM-RegFix) that keeps re-applying the
-     values until the client is installed and the values are correct (see "Retry task").
-  4. Renames the PC.
-  5. Restarts ONCE, at the very end, and only if the rename actually happened. Before it
-     restarts it waits (up to about 10 minutes) for other installers to finish.
+  2. On library customer PCs (Role CLIENT), installs the iCAM Workstation Control Client
+     if it is not already installed (see "iCAM Workstation install"). The iCAM Print
+     Client is NOT installed by this script.
+  3. On CLIENT PCs, points the iCAM Cafe Client and Print Client at the site's admin PC
+     (same site code, ending -201). The values are written to both the 64-bit registry
+     view and the WOW6432Node (32-bit) view, because the iCAM client may be a 32-bit
+     program.
+  4. If the iCAM Workstation Control Client does not look installed yet, or the values do
+     not read back correctly, it registers a scheduled task (LBE-iCAM-RegFix) that keeps
+     re-trying the install (if needed) and re-applying the values until the client is
+     installed and the values are correct (see "Retry task").
+  5. Renames the PC.
+  6. Restarts ONCE, at the very end, if the rename actually happened OR the iCAM install
+     reported that a reboot is needed (MSI exit code 1641 or 3010). Before it restarts it
+     waits (up to about 10 minutes) for other installers to finish.
+
+  iCAM Workstation install
+  - Downloads https://updates.imil.uk/versions/WC/WCClient5100.zip (TLS 1.2) into
+    C:\ProgramData\Faronics\iCAMDeploy, extracts it, finds the MSI named exactly
+    "iCAM Workstation Control Client 5.10.1.0 SSL.msi" and installs it silently with
+    msiexec /qn /norestart, so the MSI can never restart the PC by itself.
+  - Skipped if a program matching the Workstation Control Client detection pattern is
+    already in the uninstall list, so running it again is safe (idempotent).
+  - An install failure never stops the script: the error is logged, the registry values
+    are still written and the retry task is registered to try the install again.
+  - The iCAM Print Client is neither installed nor uninstalled by this script.
+  - MSI log: C:\ProgramData\Faronics\iCAMDeploy\WorkstationClient.log (plus a numbered
+    log for each retry-task install).
+
+  IMPORTANT - remove the separate iCAM install task
+  If the Deep Freeze Cloud post-imaging task list still has the separate iCAM install
+  script (the one that installed the Workstation Control Client AND the Print Client),
+  remove that task. Otherwise iCAM is installed twice and the Print Client gets installed
+  even though it is not wanted.
 
   Restart rules
   - Every other step is finished before any restart is considered.
-  - No restart if the name already matched or nothing changed.
+  - No restart if the name already matched and the iCAM install did not ask for a reboot.
   - $RestartMode = 'Script' : this script restarts the PC itself (default).
   - $RestartMode = 'None'   : this script never restarts; it only logs that a restart is
                               needed, so Deep Freeze Cloud or an admin can do it.
   - If someone else has already scheduled a restart, shutdown.exe returns error 1190 and
     this script does not schedule a second one.
+  - If the rename itself fails, the script stops with exit code 1 and does not restart
+    (same as version 2). Any reboot the iCAM install needs then happens at the next restart.
 
   Retry task
   The task runs a small helper, C:\ProgramData\LBE\iCAM-RegFix.ps1, at startup and every
-  15 minutes as SYSTEM. The helper removes its own task and files once the iCAM client is
-  detected AND both values read back correctly. It gives up after 7 days or about 700 runs.
-  IMPORTANT: on a Frozen Deep Freeze PC, every change (the registry values, the helper, the
-  scheduled task) is lost on reboot. This script therefore needs the PC to be Thawed, or in
-  a maintenance period, when it runs.
+  15 minutes as SYSTEM. Version 3: if the iCAM Workstation Control Client is not detected,
+  the helper first tries to install it again (same download, MSI and checks as above, never
+  restarting the PC), then re-applies the registry values. The helper removes its own task
+  and files once the client is detected AND both values read back correctly. It gives up
+  after 7 days or about 700 runs.
+  IMPORTANT: on a Frozen Deep Freeze PC, every change (the installed client, the registry
+  values, the helper, the scheduled task) is lost on reboot. This script therefore needs
+  the PC to be Thawed, or in a maintenance period, when it runs and while the retry task
+  is still active.
+
+  Version notes
+  - v1: rename by serial number, iCAM registry values.
+  - v2: registry values in both views with read-back, iCAM detection, retry task, single
+        controlled restart at the end.
+  - v3: iCAM Workstation Control Client install added (CLIENT PCs only), Print Client not
+        installed; detection tightened to the Workstation Control Client; retry task also
+        re-tries the install; restart also happens if the MSI asked for a reboot.
 
   Log: C:\Windows\Temp\PostImage-Rename.log
   To add or change devices, edit the table below (Role: CLIENT, ADMIN, PUBLIC or SKIP).
@@ -52,11 +90,49 @@ $RestartPollSeconds    = 15     # how often to check while waiting
 # effect at the next restart. $true = restart regardless.
 $RestartIfStillBusy    = $false
 
-# How the script decides that the iCAM client "looks installed": any program in the
-# Windows uninstall list whose DisplayName matches one of these wildcard patterns.
-# This is a best guess, not a confirmed product fact. Edit it if the real product name
-# is different (see Programs and Features on a PC that already has the client).
-$ICamUninstallPatterns = @('*Cafe Client*', '*Print Client*', '*Insight Media*', '*iCAM*')
+# How the script decides that the iCAM Workstation Control Client "looks installed": any
+# program in the Windows uninstall list whose DisplayName matches one of these wildcard
+# patterns. ASSUMPTION: the pattern is based on the MSI file name
+# "iCAM Workstation Control Client 5.10.1.0 SSL.msi". The exact DisplayName is unconfirmed
+# until it has been checked on a real PC (see Programs and Features after installing).
+# Version 2 also had the broad patterns '*Cafe Client*', '*Print Client*', '*Insight Media*'
+# and '*iCAM*'. They were removed because '*Print Client*' and '*iCAM*' also match the iCAM
+# Print Client, which would make the script think the Workstation client is installed when
+# it is not, and skip the install.
+$ICamUninstallPatterns = @('*iCAM Workstation Control Client*')
+
+# ---------------------------------------------------------------------------
+# iCAM Workstation Control Client install settings (version 3)
+# ---------------------------------------------------------------------------
+# $true (default) = install the Workstation Control Client on CLIENT PCs if it is missing.
+# $false          = never install; behave like version 2 for the install part.
+$InstallICamWorkstation = $true
+
+# Which roles get the install. ASSUMPTION: only CLIENT (library customer PCs), because that
+# is the only role for which this script configures the iCAM client. ADMIN and PUBLIC PCs
+# are not touched by the install.
+$ICamInstallRoles = @('CLIENT')
+
+# Taken from the customer's separate iCAM install script.
+$ICamWorkDir       = 'C:\ProgramData\Faronics\iCAMDeploy'
+$ICamWCUrl         = 'https://updates.imil.uk/versions/WC/WCClient5100.zip'
+$ICamWCZipName     = 'WCClient5100.zip'
+$ICamWCExtractName = 'WC'
+$ICamWCMsiName     = 'iCAM Workstation Control Client 5.10.1.0 SSL.msi'
+$ICamWCMsiLog      = Join-Path $ICamWorkDir 'WorkstationClient.log'
+
+# The iCAM Print Client (PCClient5020.zip / "iCAM Print Client 5.0.2.0.msi" in the
+# customer's old install script) is deliberately NOT installed here, because the customer
+# only wants the Workstation Control Client. It is also not uninstalled.
+
+$ICamMsiSuccessCodes   = @(0)          # installed, no reboot needed
+$ICamMsiRebootCodes    = @(1641, 3010) # installed, reboot needed (handled by the final restart)
+$ICamMsiBusyCode       = 1618          # another installation is already in progress
+$ICamDownloadAttempts  = 3             # download tries
+$ICamDownloadPauseSeconds = 30         # pause between download tries
+$ICamDownloadTimeoutSeconds = 300      # per download try
+$ICamMsiBusyRetries    = 10            # extra msiexec tries while another install is running (1618)
+$ICamMsiBusyPauseSeconds = 30          # pause between those tries
 
 # Retry task settings
 $RegFixTaskName        = 'LBE-iCAM-RegFix'
@@ -66,6 +142,9 @@ $RegFixCounter         = Join-Path $RegFixDir 'iCAM-RegFix.counter'
 $RegFixIntervalMinutes = 15
 $RegFixGiveUpDays      = 7
 $RegFixGiveUpRuns      = 700
+# Version 3: the helper may download and install, so it is allowed to run longer than the
+# 10 minutes used in version 2. Overlapping runs are still prevented (IgnoreNew).
+$RegFixTimeLimitMinutes = 45
 
 $LogFile = 'C:\Windows\Temp\PostImage-Rename.log'
 
@@ -181,6 +260,148 @@ function Get-ICamClientMatch {
     return $null
 }
 
+# ---------------------------------------------------------------------------
+# iCAM Workstation Control Client install (version 3)
+# ---------------------------------------------------------------------------
+
+# True if a Workstation Control Client entry is in the uninstall list.
+function Test-ICamWorkstationInstalled {
+    $m = Get-ICamClientMatch
+    if ($m) { Write-Log "iCAM Workstation Control Client looks installed: $m"; return $true }
+    return $false
+}
+
+# Downloads a file, retrying up to $ICamDownloadAttempts times. Returns $true on success.
+function Get-ICamDownload([string]$Url, [string]$OutFile) {
+    for ($i = 1; $i -le $ICamDownloadAttempts; $i++) {
+        try {
+            # Force TLS 1.2 (Windows PowerShell 5.1 may otherwise not offer it).
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
+            Write-Log "Downloading $Url (attempt $i of $ICamDownloadAttempts)..."
+            $ProgressPreference = 'SilentlyContinue'   # much faster downloads in Windows PowerShell 5.1
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $ICamDownloadTimeoutSeconds -ErrorAction Stop
+            if ((Test-Path -LiteralPath $OutFile) -and ((Get-Item -LiteralPath $OutFile).Length -gt 0)) {
+                Write-Log "Downloaded $OutFile ($((Get-Item -LiteralPath $OutFile).Length) bytes)."
+                return $true
+            }
+            Write-Log "Download attempt $i produced no file."
+        } catch {
+            Write-Log "Download attempt $i failed: $($_.Exception.Message)"
+        }
+        if ($i -lt $ICamDownloadAttempts) {
+            Write-Log "Waiting $ICamDownloadPauseSeconds seconds before the next download attempt."
+            Start-Sleep -Seconds $ICamDownloadPauseSeconds
+        }
+    }
+    return $false
+}
+
+# Removes the downloaded zip and the extracted folder.
+function Remove-ICamInstallFiles([string]$ZipPath, [string]$ExtractPath) {
+    foreach ($p in @($ZipPath, $ExtractPath)) {
+        try {
+            if ($p -and (Test-Path -LiteralPath $p)) {
+                Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+                Write-Log "Removed $p"
+            }
+        } catch {
+            Write-Log "Warning: could not remove $p : $($_.Exception.Message)"
+        }
+    }
+}
+
+# Runs msiexec silently with /norestart. If msiexec reports 1618 (another install is in
+# progress), waits and tries again. Returns the exit code.
+function Invoke-ICamMsi([string]$MsiPath, [string]$MsiLog) {
+    $msiArgs = '/i "{0}" /qn /norestart /L*v "{1}"' -f $MsiPath, $MsiLog
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        Write-Log "Running: msiexec.exe $msiArgs"
+        $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru -ErrorAction Stop
+        $code = $p.ExitCode
+        Write-Log "msiexec exit code: $code (MSI log: $MsiLog)"
+        if ($code -ne $ICamMsiBusyCode) { return $code }
+        if ($attempt -gt $ICamMsiBusyRetries) {
+            Write-Log "msiexec is still busy (1618) after $attempt tries. Giving up for now."
+            return $code
+        }
+        Write-Log "Another installation is in progress (1618). Trying again in $ICamMsiBusyPauseSeconds seconds."
+        Start-Sleep -Seconds $ICamMsiBusyPauseSeconds
+    }
+}
+
+# Installs the Workstation Control Client if it is not already installed.
+# Returns a hashtable: Status = 'Disabled' | 'AlreadyInstalled' | 'Installed' |
+# 'InstalledRebootNeeded' | 'Failed'; RebootNeeded = $true/$false.
+# Never throws and never restarts the PC.
+function Install-ICamWorkstation([string]$MsiLogPath) {
+    $result = @{ Status = 'Failed'; RebootNeeded = $false }
+    if (-not $InstallICamWorkstation) {
+        Write-Log 'InstallICamWorkstation is off. Not installing the iCAM Workstation Control Client.'
+        $result.Status = 'Disabled'
+        return $result
+    }
+    if (Test-ICamWorkstationInstalled) {
+        Write-Log 'Skipping the iCAM Workstation Control Client install because it is already installed.'
+        $result.Status = 'AlreadyInstalled'
+        return $result
+    }
+    Write-Log 'iCAM Workstation Control Client not detected. Starting the install.'
+
+    $zipPath     = Join-Path $ICamWorkDir $ICamWCZipName
+    $extractPath = Join-Path $ICamWorkDir $ICamWCExtractName
+    try {
+        if (-not (Test-Path -LiteralPath $ICamWorkDir)) { New-Item -Path $ICamWorkDir -ItemType Directory -Force | Out-Null }
+
+        if (-not (Get-ICamDownload $ICamWCUrl $zipPath)) {
+            Write-Log "ERROR: could not download $ICamWCUrl after $ICamDownloadAttempts attempts."
+            return $result
+        }
+
+        if (Test-Path -LiteralPath $extractPath) { Remove-Item -LiteralPath $extractPath -Recurse -Force -ErrorAction SilentlyContinue }
+        Write-Log "Extracting $zipPath to $extractPath"
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractPath -Force -ErrorAction Stop
+
+        $msi = Get-ChildItem -LiteralPath $extractPath -Filter $ICamWCMsiName -Recurse -File -ErrorAction SilentlyContinue |
+               Select-Object -First 1
+        if (-not $msi) {
+            Write-Log "ERROR: MSI '$ICamWCMsiName' was not found in $extractPath."
+            return $result
+        }
+        Write-Log "Found MSI: $($msi.FullName)"
+        Write-Log "MSI log will be written to $MsiLogPath"
+
+        $code = Invoke-ICamMsi $msi.FullName $MsiLogPath
+
+        if ($ICamMsiSuccessCodes -contains $code) {
+            $result.Status = 'Installed'
+        } elseif ($ICamMsiRebootCodes -contains $code) {
+            $result.Status = 'InstalledRebootNeeded'
+            $result.RebootNeeded = $true
+            Write-Log "The MSI reported that a reboot is needed (exit code $code). It will be handled by the single restart at the end."
+        } else {
+            Write-Log "ERROR: iCAM Workstation Control Client install failed with msiexec exit code $code. See MSI log: $MsiLogPath"
+            return $result
+        }
+
+        # Confirm it now appears in the uninstall list (a reboot-needed install may only
+        # show up after the restart, which is logged but not treated as a failure).
+        if (Test-ICamWorkstationInstalled) {
+            Write-Log "iCAM Workstation Control Client install finished: $($result.Status)."
+        } else {
+            Write-Log "Warning: msiexec reported success (exit code $code) but the iCAM Workstation Control Client is not in the uninstall list yet. See MSI log: $MsiLogPath"
+        }
+        return $result
+    } catch {
+        Write-Log "ERROR installing the iCAM Workstation Control Client: $($_.Exception.Message)"
+        return $result
+    } finally {
+        Remove-ICamInstallFiles $zipPath $extractPath
+    }
+}
+
 # Returns a short reason if something else is busy installing or restarting, else $null.
 function Get-RestartBlocker {
     # One msiexec.exe is normally just the idle Windows Installer service; more than one
@@ -217,9 +438,11 @@ function Wait-ForQuietSystem {
 function Register-ICamRegFix([string]$AdminHost) {
     # ---- helper script text (single-quoted here-string: nothing is expanded here) ----
     $template = @'
-# iCAM registry re-apply helper. Written by Set-ComputerNameFromSerial.ps1.
-# Runs as SYSTEM from the scheduled task. Removes itself once the iCAM client is detected
-# and both registry values read back correctly, or after the give-up limit.
+# iCAM install retry and registry re-apply helper (version 3). Written by
+# Set-ComputerNameFromSerial.ps1. Runs as SYSTEM from the scheduled task. If the iCAM
+# Workstation Control Client is not detected it tries to install it again (never
+# restarting the PC), then re-applies the registry values. Removes itself once the client
+# is detected and both registry values read back correctly, or after the give-up limit.
 $AdminHost      = '%%ADMINHOST%%'
 $TaskName       = '%%TASKNAME%%'
 $Patterns       = @(%%PATTERNS%%)
@@ -228,6 +451,19 @@ $GiveUpRuns     = %%GIVEUPRUNS%%
 $LogFile        = '%%LOGFILE%%'
 $HelperFile     = $MyInvocation.MyCommand.Path
 $CounterFile    = '%%COUNTER%%'
+# Version 3: iCAM Workstation Control Client install settings (baked in by the main script)
+$InstallClient  = %%INSTALLCLIENT%%
+$WorkDir        = '%%WORKDIR%%'
+$WCUrl          = '%%WCURL%%'
+$WCZipName      = '%%WCZIP%%'
+$WCExtractName  = '%%WCEXTRACT%%'
+$WCMsiName      = '%%WCMSINAME%%'
+$WCMsiLogBase   = '%%WCMsiLog%%'
+$DownloadAttempts = %%DLATTEMPTS%%
+$DownloadPauseSeconds = %%DLPAUSE%%
+$DownloadTimeoutSeconds = %%DLTIMEOUT%%
+$MsiBusyRetries = %%BUSYRETRIES%%
+$MsiBusyPauseSeconds = %%BUSYPAUSE%%
 $Values = @(
     @{ SubKey = 'SOFTWARE\Insight Media\Cafe Client';  Name = 'ServerAddress' },
     @{ SubKey = 'SOFTWARE\Insight Media\Print Client'; Name = 'Server IP' }
@@ -317,6 +553,76 @@ function Get-ClientMatch {
     return $null
 }
 
+# Version 3: download with retries. Returns $true on success.
+function Get-Download([string]$Url, [string]$OutFile) {
+    for ($i = 1; $i -le $DownloadAttempts; $i++) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
+            Write-Log "Downloading $Url (attempt $i of $DownloadAttempts)..."
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $DownloadTimeoutSeconds -ErrorAction Stop
+            if ((Test-Path -LiteralPath $OutFile) -and ((Get-Item -LiteralPath $OutFile).Length -gt 0)) {
+                Write-Log "Downloaded $OutFile."
+                return $true
+            }
+            Write-Log "Download attempt $i produced no file."
+        } catch {
+            Write-Log "Download attempt $i failed: $($_.Exception.Message)"
+        }
+        if ($i -lt $DownloadAttempts) { Start-Sleep -Seconds $DownloadPauseSeconds }
+    }
+    return $false
+}
+
+# Version 3: tries to install the iCAM Workstation Control Client. Only called when it is
+# not detected in the uninstall list, so it is safe to run again. Never restarts the PC
+# (msiexec /qn /norestart). Never throws.
+function Install-Client([int]$RunNumber) {
+    $zipPath     = Join-Path $WorkDir $WCZipName
+    $extractPath = Join-Path $WorkDir $WCExtractName
+    $msiLog      = $WCMsiLogBase -replace '\.log$', ("-RegFix-run{0}.log" -f $RunNumber)
+    try {
+        if (-not (Test-Path -LiteralPath $WorkDir)) { New-Item -Path $WorkDir -ItemType Directory -Force | Out-Null }
+        if (-not (Get-Download $WCUrl $zipPath)) {
+            Write-Log "ERROR: could not download $WCUrl."
+            return
+        }
+        if (Test-Path -LiteralPath $extractPath) { Remove-Item -LiteralPath $extractPath -Recurse -Force -ErrorAction SilentlyContinue }
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractPath -Force -ErrorAction Stop
+        $msi = Get-ChildItem -LiteralPath $extractPath -Filter $WCMsiName -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $msi) {
+            Write-Log "ERROR: MSI '$WCMsiName' was not found in $extractPath."
+            return
+        }
+        $msiArgs = '/i "{0}" /qn /norestart /L*v "{1}"' -f $msi.FullName, $msiLog
+        $attempt = 0
+        while ($true) {
+            $attempt++
+            Write-Log "Running: msiexec.exe $msiArgs"
+            $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru -ErrorAction Stop
+            $code = $p.ExitCode
+            Write-Log "msiexec exit code: $code (MSI log: $msiLog)"
+            if ($code -ne 1618 -or $attempt -gt $MsiBusyRetries) { break }
+            Write-Log "Another installation is in progress (1618). Trying again in $MsiBusyPauseSeconds seconds."
+            Start-Sleep -Seconds $MsiBusyPauseSeconds
+        }
+        if ($code -eq 0) {
+            Write-Log 'iCAM Workstation Control Client installed.'
+        } elseif ($code -eq 1641 -or $code -eq 3010) {
+            Write-Log "iCAM Workstation Control Client installed; the MSI asked for a reboot (exit code $code). Not restarting from the retry task; it takes effect at the next restart."
+        } else {
+            Write-Log "ERROR: iCAM Workstation Control Client install failed with msiexec exit code $code. See MSI log: $msiLog"
+        }
+    } catch {
+        Write-Log "ERROR installing the iCAM Workstation Control Client: $($_.Exception.Message)"
+    } finally {
+        foreach ($f in @($zipPath, $extractPath)) {
+            try { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force -ErrorAction Stop } } catch { Write-Log "Warning: could not remove $f : $($_.Exception.Message)" }
+        }
+    }
+}
+
 # Removes the scheduled task(s), the counter file and this helper.
 function Remove-Self([string]$Why) {
     Write-Log "Removing scheduled task, counter file and helper. Reason: $Why"
@@ -366,11 +672,23 @@ if ($ageDays -gt $GiveUpDays -or $runs -gt $GiveUpRuns) {
     exit 0
 }
 
+# Version 3: re-try the install first if the client is missing.
+if ($InstallClient) {
+    if (Get-ClientMatch) {
+        Write-Log 'iCAM Workstation Control Client already installed. No install needed.'
+    } else {
+        Write-Log 'iCAM Workstation Control Client not detected. Trying the install again.'
+        Install-Client $runs
+    }
+} else {
+    Write-Log 'Install retry is off for this PC.'
+}
+
 Set-Values
 $valuesOk = Test-Values
 $client   = Get-ClientMatch
 
-if ($client) { Write-Log "iCAM client detected: $client" } else { Write-Log 'iCAM client not detected yet.' }
+if ($client) { Write-Log "iCAM Workstation Control Client detected: $client" } else { Write-Log 'iCAM Workstation Control Client not detected yet.' }
 if ($valuesOk) { Write-Log 'Both values read back correctly in both registry views.' } else { Write-Log 'Values did not read back correctly.' }
 
 if ($client -and $valuesOk) {
@@ -391,6 +709,18 @@ exit 0
     $text = $text.Replace('%%GIVEUPRUNS%%', [string]$RegFixGiveUpRuns)
     $text = $text.Replace('%%LOGFILE%%',    $LogFile)
     $text = $text.Replace('%%COUNTER%%',    $RegFixCounter)
+    $text = $text.Replace('%%INSTALLCLIENT%%', $(if ($InstallForThisPc) { '$true' } else { '$false' }))
+    $text = $text.Replace('%%WORKDIR%%',     $ICamWorkDir)
+    $text = $text.Replace('%%WCURL%%',       $ICamWCUrl)
+    $text = $text.Replace('%%WCZIP%%',       $ICamWCZipName)
+    $text = $text.Replace('%%WCEXTRACT%%',   $ICamWCExtractName)
+    $text = $text.Replace('%%WCMSINAME%%',   $ICamWCMsiName)
+    $text = $text.Replace('%%WCMsiLog%%',    $ICamWCMsiLog)
+    $text = $text.Replace('%%DLATTEMPTS%%',  [string]$ICamDownloadAttempts)
+    $text = $text.Replace('%%DLPAUSE%%',     [string]$ICamDownloadPauseSeconds)
+    $text = $text.Replace('%%DLTIMEOUT%%',   [string]$ICamDownloadTimeoutSeconds)
+    $text = $text.Replace('%%BUSYRETRIES%%', [string]$ICamMsiBusyRetries)
+    $text = $text.Replace('%%BUSYPAUSE%%',   [string]$ICamMsiBusyPauseSeconds)
 
     try {
         if (-not (Test-Path -LiteralPath $RegFixDir)) { New-Item -Path $RegFixDir -ItemType Directory -Force | Out-Null }
@@ -422,7 +752,7 @@ exit 0
             AllowStartIfOnBatteries    = $true
             DontStopIfGoingOnBatteries = $true
             MultipleInstances          = 'IgnoreNew'
-            ExecutionTimeLimit         = (New-TimeSpan -Minutes 10)
+            ExecutionTimeLimit         = (New-TimeSpan -Minutes $RegFixTimeLimitMinutes)
         }
         $settings = New-ScheduledTaskSettingsSet @settingsParams
         $registerParams = @{
@@ -431,7 +761,7 @@ exit 0
             Trigger     = @($atStart, $repeat)
             Principal   = $principal
             Settings    = $settings
-            Description = 'Re-applies the iCAM server registry values until the iCAM client is installed.'
+            Description = 'Re-tries the iCAM Workstation Control Client install if needed and re-applies the iCAM server registry values until the client is installed.'
             Force       = $true
             ErrorAction = 'Stop'
         }
@@ -648,7 +978,7 @@ TBC,LBE-WV-L295-028,SKIP,Edmonton Library - First Floor
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-Write-Log '===== Script started (v2) ====='
+Write-Log '===== Script started (v3) ====='
 
 if ($RestartMode -ne 'Script' -and $RestartMode -ne 'None') {
     Write-Log "Unknown RestartMode '$RestartMode'. Using 'Script'."
@@ -674,7 +1004,25 @@ if ($Device.Role -eq 'SKIP' -or $Device.Name -eq 'TBC') {
 $NewName = $Device.Name.Trim()
 Write-Log "Matched: Name=$NewName Role=$($Device.Role) Location=$($Device.Location)"
 
-# 2. iCAM registry settings (library customer PCs only) - no restart happens in this step
+# 2. iCAM Workstation Control Client install (version 3) - no restart happens in this step
+$InstallRebootNeeded = $false
+$InstallFailed       = $false
+$InstallForThisPc    = $false
+if (($ICamInstallRoles -contains $Device.Role) -and $InstallICamWorkstation) {
+    $InstallForThisPc = $true
+    Write-Log "Role is $($Device.Role): checking the iCAM Workstation Control Client install."
+    $InstallResult = Install-ICamWorkstation $ICamWCMsiLog
+    Write-Log "iCAM Workstation Control Client install result: $($InstallResult.Status)"
+    if ($InstallResult.RebootNeeded) { $InstallRebootNeeded = $true }
+    if ($InstallResult.Status -eq 'Failed') {
+        $InstallFailed = $true
+        Write-Log 'The install failed. Carrying on with the registry settings and the rename; the retry task will try the install again.'
+    }
+} else {
+    Write-Log "Role is $($Device.Role): iCAM Workstation Control Client not installed by this script."
+}
+
+# 3. iCAM registry settings (library customer PCs only) - no restart happens in this step
 if ($Device.Role -eq 'CLIENT') {
     if ($NewName -match '^(LBE-WV-L\d{3})-') {
         $AdminHost = "$($Matches[1])-201"
@@ -684,21 +1032,22 @@ if ($Device.Role -eq 'CLIENT') {
         $ValuesOk    = Test-ICamValues $AdminHost
         $ClientMatch = Get-ICamClientMatch
 
-        if ($ClientMatch) { Write-Log "iCAM client looks installed: $ClientMatch" }
-        else { Write-Log 'iCAM client was NOT detected in the uninstall lists.' }
+        if ($ClientMatch) { Write-Log "iCAM Workstation Control Client looks installed: $ClientMatch" }
+        else { Write-Log 'iCAM Workstation Control Client was NOT detected in the uninstall lists.' }
         if ($ValuesOk) { Write-Log 'Both registry values read back correctly in both registry views.' }
         else { Write-Log 'Registry values did NOT read back correctly.' }
 
-        # 3. Schedule the retry if the client is missing or the values are not right
-        if ((-not $ClientMatch) -or (-not $ValuesOk)) {
-            Write-Log "Scheduling the retry task $RegFixTaskName so the values are re-applied later."
+        # 4. Schedule the retry if the client is missing, the install failed, or the values
+        #    are not right. The retry task re-tries the install if the client is missing.
+        if ((-not $ClientMatch) -or (-not $ValuesOk) -or $InstallFailed) {
+            Write-Log "Scheduling the retry task $RegFixTaskName so the install is re-tried (if needed) and the values are re-applied later."
             if (Register-ICamRegFix $AdminHost) {
                 Write-Log 'Retry task is in place. It removes itself once the client is detected and the values are correct.'
             } else {
                 Write-Log 'WARNING: the retry task could not be set up. The iCAM values may need applying by hand.'
             }
         } else {
-            Write-Log 'iCAM client detected and values correct. No retry task needed.'
+            Write-Log 'iCAM Workstation Control Client detected and values correct. No retry task needed.'
         }
     } else {
         Write-Log "Could not work out the site code from $NewName. Registry not changed."
@@ -707,7 +1056,7 @@ if ($Device.Role -eq 'CLIENT') {
     Write-Log "Role is $($Device.Role): iCAM registry settings not applied, no retry task."
 }
 
-# 4. Rename
+# 5. Rename
 $RenameDone = $false
 if ($env:COMPUTERNAME -ieq $NewName) {
     Write-Log "Computer is already named $NewName. No rename needed."
@@ -718,19 +1067,24 @@ if ($env:COMPUTERNAME -ieq $NewName) {
         Write-Log "Renamed $env:COMPUTERNAME to $NewName. A restart is needed for the new name to take effect."
     } catch {
         Write-Log "ERROR renaming computer: $($_.Exception.Message). No restart."
+        if ($InstallRebootNeeded) { Write-Log 'Note: the iCAM install asked for a reboot. That happens at the next restart.' }
         exit 1
     }
 }
 
-# 5. Restart - the very last step, once, and only if the rename actually happened
-if (-not $RenameDone) {
-    Write-Log 'Nothing changed the computer name, so no restart is needed.'
+# 6. Restart - the very last step, once, if the rename actually happened OR the iCAM
+#    install reported that a reboot is needed (MSI exit code 1641 or 3010)
+$RestartReasons = @()
+if ($RenameDone) { $RestartReasons += 'the computer was renamed' }
+if ($InstallRebootNeeded) { $RestartReasons += 'the iCAM Workstation Control Client install asked for a reboot' }
+if ($RestartReasons.Count -eq 0) {
+    Write-Log 'Nothing changed the computer name and the iCAM install did not ask for a reboot, so no restart is needed.'
     Write-Log '===== Script finished ====='
     exit 0
 }
 
 if ($RestartMode -eq 'None') {
-    Write-Log "RestartMode is 'None'. Not restarting. A restart is still needed for the new name; leave it to Deep Freeze Cloud or an administrator."
+    Write-Log "RestartMode is 'None'. Not restarting. A restart is still needed ($($RestartReasons -join '; ')); leave it to Deep Freeze Cloud or an administrator."
     Write-Log '===== Script finished ====='
     exit 0
 }
@@ -738,13 +1092,14 @@ if ($RestartMode -eq 'None') {
 Write-Log "Checking that no installers or other restarts are in progress (up to $RestartWaitMaxSeconds seconds)."
 $Quiet = Wait-ForQuietSystem
 if ((-not $Quiet) -and (-not $RestartIfStillBusy)) {
-    Write-Log 'Not restarting because the system is still busy. A restart is still needed for the new name; leave it to Deep Freeze Cloud or an administrator.'
+    Write-Log "Not restarting because the system is still busy. A restart is still needed ($($RestartReasons -join '; ')); leave it to Deep Freeze Cloud or an administrator."
     Write-Log '===== Script finished ====='
     exit 0
 }
 if (-not $Quiet) { Write-Log 'RestartIfStillBusy is on, so restarting anyway.' }
 
-$ShutdownOutput = & shutdown.exe /r /t $RestartDelaySeconds /c "Applying new computer name $NewName" 2>&1
+Write-Log "Restart needed because: $($RestartReasons -join '; ')."
+$ShutdownOutput = & shutdown.exe /r /t $RestartDelaySeconds /c "Post-imaging: applying new computer name / iCAM install" 2>&1
 $ShutdownCode = $LASTEXITCODE
 if ($ShutdownCode -eq 0) {
     Write-Log "Restart scheduled in $RestartDelaySeconds seconds."
