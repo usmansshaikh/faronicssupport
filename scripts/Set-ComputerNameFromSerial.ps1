@@ -1,83 +1,136 @@
 <#
-  Post-imaging iCAM Workstation Control Client install, rename and iCAM client configuration  (version 3)
-  Run as a Deep Freeze Cloud post-imaging task (runs as SYSTEM, no domain credentials needed).
+  Post-imaging all-in-one: Office 2024 LTSC, iCAM Workstation Control Client, Print In City,
+  iCAM registry values, rename by serial number, ONE restart  (version 4)
+  Run as ONE Deep Freeze Cloud post-imaging task (runs as SYSTEM, no domain credentials,
+  no network share, no net use).
 
   What it does, in this order
-  1. Reads the BIOS serial number and looks it up in the table below.
-  2. On library customer PCs (Role CLIENT), installs the iCAM Workstation Control Client
-     if it is not already installed (see "iCAM Workstation install"). The iCAM Print
-     Client is NOT installed by this script.
-  3. On CLIENT PCs, points the iCAM Cafe Client and Print Client at the site's admin PC
-     (same site code, ending -201). The values are written to both the 64-bit registry
-     view and the WOW6432Node (32-bit) view, because the iCAM client may be a 32-bit
-     program.
-  4. If the iCAM Workstation Control Client does not look installed yet, or the values do
-     not read back correctly, it registers a scheduled task (LBE-iCAM-RegFix) that keeps
-     re-trying the install (if needed) and re-applying the values until the client is
-     installed and the values are correct (see "Retry task").
-  5. Renames the PC.
-  6. Restarts ONCE, at the very end, if the rename actually happened OR the iCAM install
-     reported that a reboot is needed (MSI exit code 1641 or 3010). Before it restarts it
-     waits (up to about 10 minutes) for other installers to finish.
+  1. Preflight: reads the BIOS serial number, looks it up in the table below (role), finds
+     the installers on the imaging USB drive, checks free disk space and waits for any
+     other msiexec install to finish.
+  2. Office LTSC Professional Plus 2024 (MAK): setup.exe /configure from the USB, then
+     activation and licence status through OSPP.VBS.
+  3. iCAM Workstation Control Client (CLIENT PCs only): from the USB if it is there,
+     otherwise from the internet (the v3 download). The Print Client is NOT installed.
+  4. Print In City: pic_driver_v303.exe /S from the USB.
+  5. iCAM registry values (CLIENT PCs only), both registry views, read back.
+  6. Verification of everything above (logged).
+  7. If anything is missing or failed, registers the retry task LBE-iCAM-RegFix (see "Retry
+     task").
+  8. Renames the PC.
+  9. Restarts ONCE, at the very end, if the rename ran OR any installer reported that a
+     reboot is needed (exit code 1641 or 3010). Before restarting it waits (up to about
+     10 minutes) for other installers to finish.
 
-  iCAM Workstation install
-  - Downloads https://updates.imil.uk/versions/WC/WCClient5100.zip (TLS 1.2) into
-    C:\ProgramData\Faronics\iCAMDeploy, extracts it, finds the MSI named exactly
-    "iCAM Workstation Control Client 5.10.1.0 SSL.msi" and installs it silently with
-    msiexec /qn /norestart, so the MSI can never restart the PC by itself.
-  - Skipped if a program matching the Workstation Control Client detection pattern is
-    already in the uninstall list, so running it again is safe (idempotent).
-  - An install failure never stops the script: the error is logged, the registry values
-    are still written and the retry task is registered to try the install again.
-  - The iCAM Print Client is neither installed nor uninstalled by this script.
-  - MSI log: C:\ProgramData\Faronics\iCAMDeploy\WorkstationClient.log (plus a numbered
-    log for each retry-task install).
+  Why this order (my reasoning, not a product requirement)
+  - Office is the biggest and slowest job and needs the USB, so it runs first while the USB
+    is certainly in. iCAM comes next (it can fall back to the internet). Print In City is
+    last of the installers. One failing component never stops the others.
+  - The registry values go after the iCAM install, because the iCAM client may create or
+    overwrite its own keys when it installs.
+  - The rename and the single restart are always last, so nothing restarts the PC while an
+    installer is still working.
 
-  IMPORTANT - remove the separate iCAM install task
-  If the Deep Freeze Cloud post-imaging task list still has the separate iCAM install
-  script (the one that installed the Workstation Control Client AND the Print Client),
-  remove that task. Otherwise iCAM is installed twice and the Print Client gets installed
-  even though it is not wanted.
+  Where the installers come from (the imaging USB drive)
+  - <USB>\Deepfreeze\Office2024LTSC\setup.exe and configuration.xml
+  - <USB>\Deepfreeze\iCAMWorkstation\WCClient5100.zip  (or the MSI itself)  [optional]
+  - <USB>\Deepfreeze\PrintInCity\pic_driver_v303.exe
+  - E:\Deepfreeze is used if it exists. If not, every local or removable drive (not the
+    system drive, not network drives) is scanned for a \Deepfreeze folder that contains at
+    least one of the expected subfolders. Set $UsbRootOverride to force a path.
+  - iCAM falls back to the internet download if it is not on the USB. Office and Print In
+    City have no fallback: without the USB they fail and the retry task tries again later
+    if the USB is in.
+
+  IMPORTANT - before using this version
+  - REMOVE the old Deep Freeze Cloud post-imaging tasks for Office, Print In City and iCAM
+    (including the old network-share wrapper tasks that took a DOMAIN\user and password).
+    Otherwise everything is installed twice (and the iCAM Print Client gets installed).
+  - The PC must be THAWED (or in a maintenance period) when this runs. On a Frozen Deep
+    Freeze PC every change is lost on restart.
+  - The imaging USB drive must be inserted when the task runs. (If it is not, the retry
+    task picks Office and Print In City up later, but only when the USB is in.)
 
   Restart rules
   - Every other step is finished before any restart is considered.
-  - No restart if the name already matched and the iCAM install did not ask for a reboot.
+  - No restart if the name already matched and no installer asked for a reboot.
   - $RestartMode = 'Script' : this script restarts the PC itself (default).
   - $RestartMode = 'None'   : this script never restarts; it only logs that a restart is
                               needed, so Deep Freeze Cloud or an admin can do it.
   - If someone else has already scheduled a restart, shutdown.exe returns error 1190 and
     this script does not schedule a second one.
-  - If the rename itself fails, the script stops with exit code 1 and does not restart
-    (same as version 2). Any reboot the iCAM install needs then happens at the next restart.
+  - If the rename itself fails, there is no restart (same as v2 and v3).
 
-  Retry task
-  The task runs a small helper, C:\ProgramData\LBE\iCAM-RegFix.ps1, at startup and every
-  15 minutes as SYSTEM. Version 3: if the iCAM Workstation Control Client is not detected,
-  the helper first tries to install it again (same download, MSI and checks as above, never
-  restarting the PC), then re-applies the registry values. The helper removes its own task
-  and files once the client is detected AND both values read back correctly. It gives up
-  after 7 days or about 700 runs.
-  IMPORTANT: on a Frozen Deep Freeze PC, every change (the installed client, the registry
-  values, the helper, the scheduled task) is lost on reboot. This script therefore needs
-  the PC to be Thawed, or in a maintenance period, when it runs and while the retry task
-  is still active.
+  Results and exit code
+  - Each component ends as Success, AlreadyInstalled, Skipped or Failed (with its exit code)
+    and the final summary is written to the log and to PostImage-Summary.json.
+  - The script exit code is 1 if any component that applied to this PC Failed, or if the
+    rename failed, and 0 otherwise. This is decided only after every other step has run.
+    (v3 returned 0 when an install failed, because the retry task was taking over. v4
+    returns 1 as requested. Set $ExitNonZeroOnComponentFailure = $false for the v3
+    behaviour. A failed rename still returns 1, as in v2 and v3. A serial number that is
+    not in the table, or is marked SKIP, still returns 0 and changes nothing.)
+
+  Retry task (LBE-iCAM-RegFix, kept under the same name as v2/v3 so old PCs are cleaned up)
+  A small helper, C:\ProgramData\LBE\iCAM-RegFix.ps1, runs at startup and every 15 minutes
+  as SYSTEM. It re-tries only what is still missing: iCAM (USB if present, otherwise the
+  internet), Office and Print In City (only when the USB is found at that moment) and the
+  registry values. It uses the same install code as this script and never restarts the PC.
+  It removes its own task and files once everything it was asked to fix is done, and gives
+  up after 7 days or about 700 runs. It needs the PC to be Thawed.
+
+  Logs (all under C:\ProgramData\LBE\PostImaging\Logs)
+  - PostImage-Main.log        main transcript-style log, every line time-stamped
+  - PostImage-Summary.json    machine-readable summary of the run
+  - Office.log, iCAM.log, PrintInCity.log   what this script did for each component
+  - Office-ODT\               Office Deployment Tool logs (see the Office notes below)
+  - Office-OSPP.log           OSPP.VBS /act and /dstatus output
+  - iCAM-WorkstationClient-msi.log   verbose MSI log
+  - C:\Windows\Temp\PostImage-Rename.log  the same main log lines, kept for continuity
+    (every line is written to both files as it happens)
+
+  Office notes
+  - The configuration.xml on the USB is copied to a local work folder first. If the USB
+    folder has Office\Data (pre-downloaded source), the copy gets Add SourcePath set to
+    the USB Office2024LTSC folder so setup does not fall back to the old network share.
+    The original and new SourcePath are logged. If there is no Office\Data folder,
+    SourcePath is left as it is and a WARNING is logged.
+  - The local copy of the xml may contain the MAK product key, so it is deleted after the
+    install and the xml is never written to the log.
 
   Version notes
   - v1: rename by serial number, iCAM registry values.
   - v2: registry values in both views with read-back, iCAM detection, retry task, single
         controlled restart at the end.
-  - v3: iCAM Workstation Control Client install added (CLIENT PCs only), Print Client not
-        installed; detection tightened to the Workstation Control Client; retry task also
-        re-tries the install; restart also happens if the MSI asked for a reboot.
+  - v3: iCAM Workstation Control Client install (USB-less, internet download), Print Client
+        not installed, retry task also re-tries the install.
+  - v4: ONE script for everything: Office 2024 LTSC and Print In City added, installers
+        read from the imaging USB drive (no network share), iCAM prefers the USB, central
+        logs and summary JSON, per-component results, retry task covers all components.
 
-  Log: C:\Windows\Temp\PostImage-Rename.log
   To add or change devices, edit the table below (Role: CLIENT, ADMIN, PUBLIC or SKIP).
 #>
 
 # ---------------------------------------------------------------------------
 # Settings (safe to edit)
 # ---------------------------------------------------------------------------
+# >>> SETTINGS BEGIN (the parse check evaluates everything up to SETTINGS END; keep it to plain assignments)
+$ScriptVersion = '4'
 
+# --- Which components to install -------------------------------------------
+$InstallOffice          = $true
+$InstallICamWorkstation = $true
+$InstallPrintInCity     = $true
+
+# Which roles get which component. Roles in the device table: CLIENT, ADMIN, PUBLIC, SKIP.
+# SKIP devices are never touched.
+# iCAM: CLIENT only (confirmed by Usman).
+# Office and Print In City: library CLIENT PCs only (confirmed by Usman).
+$ICamInstallRoles   = @('CLIENT')
+$OfficeInstallRoles = @('CLIENT')
+$PicInstallRoles    = @('CLIENT')
+
+# --- Restart ----------------------------------------------------------------
 # 'Script' = this script restarts the PC itself (default).
 # 'None'   = never restart from here; just log that a restart is needed.
 $RestartMode = 'Script'
@@ -86,10 +139,71 @@ $RestartDelaySeconds   = 30     # delay passed to shutdown.exe /t
 $RestartWaitMaxSeconds = 600    # wait up to about 10 minutes for installers to finish
 $RestartPollSeconds    = 15     # how often to check while waiting
 # If installers are still running after the wait, should we restart anyway?
-# $false (default) = do not restart; log that a restart is needed. The new name then takes
-# effect at the next restart. $true = restart regardless.
+# $false (default) = do not restart; log that a restart is needed. $true = restart regardless.
 $RestartIfStillBusy    = $false
 
+# $true (default) = exit code 1 if any component that applied to this PC failed.
+# $false          = like v3: failed installs do not change the exit code (the rename still can).
+# $true confirmed by Usman: the DFC task should show as failed.
+$ExitNonZeroOnComponentFailure = $true
+
+# --- Logs and work folders ---------------------------------------------------
+$LogDir        = 'C:\ProgramData\LBE\PostImaging\Logs'
+$WorkRoot      = 'C:\ProgramData\LBE\PostImaging\Work'
+$LogFile       = 'C:\ProgramData\LBE\PostImaging\Logs\PostImage-Main.log'
+$SummaryJson   = 'C:\ProgramData\LBE\PostImaging\Logs\PostImage-Summary.json'
+# Every main-log line is ALSO written here, so the v2/v3 log location keeps working.
+$LegacyLogFile = 'C:\Windows\Temp\PostImage-Rename.log'
+$LogPrefix     = ''     # the retry helper sets this to '[RegFix] '
+$RunSuffix     = ''     # the retry helper sets this to '-retryN' so its logs do not overwrite
+
+# --- Imaging USB drive --------------------------------------------------------
+# Leave $UsbRootOverride empty for automatic detection, or set it, for example to
+# 'F:\Deepfreeze', to force a path.
+$UsbRootOverride      = ''
+$UsbPreferredPath     = 'E:\Deepfreeze'     # used first if it exists (and no override is set)
+$UsbFolderName        = 'Deepfreeze'        # folder looked for on every other drive
+$UsbExpectedSubfolders = @('Office2024LTSC', 'PrintInCity', 'iCAMWorkstation')
+# If Office or Print In City are needed and no USB is found, keep looking for this long.
+# (ASSUMPTION: a USB drive can take a few seconds to appear after the PC has started.)
+$UsbWaitSeconds = 30
+$UsbPollSeconds = 5
+
+# --- Preflight ----------------------------------------------------------------
+# Wait for another install (more than one msiexec.exe process) before each component.
+$MsiIdleWaitSeconds = 300
+$MsiIdlePollSeconds = 15
+
+# --- Office LTSC 2024 -----------------------------------------------------------
+$OfficeFolderName = 'Office2024LTSC'
+$OfficeSetupName  = 'setup.exe'
+$OfficeXmlName    = 'configuration.xml'
+# $false (default) = run setup.exe straight from the USB. $true = copy the whole Office
+# folder to the work folder first and install from there (needs a lot more disk space).
+$OfficeCopySourceLocally = $false
+# $true = add <Logging Level="Standard" Path="..."/> to the local copy of the xml if it has
+# no Logging element. ODT logs then go to $OfficeOdtLogDir. If the xml already has a
+# Logging element it is left alone.
+$OfficeInjectLogging = $true
+$OfficeOdtLogDir     = 'C:\ProgramData\LBE\PostImaging\Logs\Office-ODT'
+# Minimum free space on the system drive before Office is attempted.
+# ASSUMPTION: 10 GB is a cautious number chosen here, not a Microsoft figure. Change it.
+$OfficeMinFreeSpaceGB = 10
+# Run OSPP.VBS /act and /dstatus after the install (as Usman's old Office script did).
+$OfficeActivate     = $true
+$OfficeSuccessCodes = @(0)
+$OfficeRebootCodes  = @(1641, 3010)   # ASSUMPTION: setup.exe may return these; treated as "reboot needed"
+
+# --- Print In City ----------------------------------------------------------------
+$PicFolderName      = 'PrintInCity'
+$PicInstallerName   = 'pic_driver_v303.exe'
+$PicArguments       = '/S'
+$PicDisplayNamePattern = 'Print\s*In\s*City|PrintInCity'   # regex, from Usman's old script
+$PicCopyLocal       = $true           # copy the installer to the work folder and run it from there
+$PicSuccessCodes    = @(0)
+$PicRebootCodes     = @(1641, 3010)   # ASSUMPTION: treated as "reboot needed" if returned
+
+# --- iCAM Workstation Control Client -----------------------------------------------
 # How the script decides that the iCAM Workstation Control Client "looks installed": any
 # program in the Windows uninstall list whose DisplayName matches one of these wildcard
 # patterns. ASSUMPTION: the pattern is based on the MSI file name
@@ -101,17 +215,10 @@ $RestartIfStillBusy    = $false
 # it is not, and skip the install.
 $ICamUninstallPatterns = @('*iCAM Workstation Control Client*')
 
-# ---------------------------------------------------------------------------
-# iCAM Workstation Control Client install settings (version 3)
-# ---------------------------------------------------------------------------
-# $true (default) = install the Workstation Control Client on CLIENT PCs if it is missing.
-# $false          = never install; behave like version 2 for the install part.
-$InstallICamWorkstation = $true
-
-# Which roles get the install. ASSUMPTION: only CLIENT (library customer PCs), because that
-# is the only role for which this script configures the iCAM client. ADMIN and PUBLIC PCs
-# are not touched by the install.
-$ICamInstallRoles = @('CLIENT')
+# Folder name under the USB Deepfreeze folder. The script looks there for the MSI itself or
+# for the zip. If neither is there, it downloads the zip (set the switch to $false to stop that).
+$ICamUsbFolderName = 'iCAMWorkstation'
+$ICamAllowInternetFallback = $true
 
 # Taken from the customer's separate iCAM install script.
 $ICamWorkDir       = 'C:\ProgramData\Faronics\iCAMDeploy'
@@ -119,7 +226,7 @@ $ICamWCUrl         = 'https://updates.imil.uk/versions/WC/WCClient5100.zip'
 $ICamWCZipName     = 'WCClient5100.zip'
 $ICamWCExtractName = 'WC'
 $ICamWCMsiName     = 'iCAM Workstation Control Client 5.10.1.0 SSL.msi'
-$ICamWCMsiLog      = Join-Path $ICamWorkDir 'WorkstationClient.log'
+$ICamWCMsiLog      = 'C:\ProgramData\LBE\PostImaging\Logs\iCAM-WorkstationClient-msi.log'
 
 # The iCAM Print Client (PCClient5020.zip / "iCAM Print Client 5.0.2.0.msi" in the
 # customer's old install script) is deliberately NOT installed here, because the customer
@@ -134,35 +241,100 @@ $ICamDownloadTimeoutSeconds = 300      # per download try
 $ICamMsiBusyRetries    = 10            # extra msiexec tries while another install is running (1618)
 $ICamMsiBusyPauseSeconds = 30          # pause between those tries
 
-# Retry task settings
-$RegFixTaskName        = 'LBE-iCAM-RegFix'
-$RegFixDir             = 'C:\ProgramData\LBE'
-$RegFixScript          = Join-Path $RegFixDir 'iCAM-RegFix.ps1'
-$RegFixCounter         = Join-Path $RegFixDir 'iCAM-RegFix.counter'
-$RegFixIntervalMinutes = 15
-$RegFixGiveUpDays      = 7
-$RegFixGiveUpRuns      = 700
-# Version 3: the helper may download and install, so it is allowed to run longer than the
-# 10 minutes used in version 2. Overlapping runs are still prevented (IgnoreNew).
-$RegFixTimeLimitMinutes = 45
-
-$LogFile = 'C:\Windows\Temp\PostImage-Rename.log'
-
 # Registry values to set on CLIENT PCs (path below HKLM, value name)
 $ICamValues = @(
     @{ SubKey = 'SOFTWARE\Insight Media\Cafe Client';  Name = 'ServerAddress' },
     @{ SubKey = 'SOFTWARE\Insight Media\Print Client'; Name = 'Server IP' }
 )
 
+# --- Retry task -----------------------------------------------------------------------
+$RegFixTaskName        = 'LBE-iCAM-RegFix'
+$RegFixDir             = 'C:\ProgramData\LBE'
+$RegFixScript          = 'C:\ProgramData\LBE\iCAM-RegFix.ps1'
+$RegFixCounter         = 'C:\ProgramData\LBE\iCAM-RegFix.counter'
+$RegFixIntervalMinutes = 15
+$RegFixGiveUpDays      = 7
+$RegFixGiveUpRuns      = 700
+# The first timed run happens this long after the task is registered (v3 used 2 minutes).
+# Longer now, so a retry cannot start an Office install while this script is still waiting
+# to restart the PC. The task also runs at every startup.
+$RegFixFirstRunDelayMinutes = 15
+# The helper may install Office, so it may run for a long time. Overlapping runs are still
+# prevented (IgnoreNew).
+$RegFixTimeLimitMinutes = 120
+# <<< SETTINGS END
+
+# Names of the settings the retry helper needs. They are copied into the helper script
+# when the task is registered (the helper then runs the same install functions as this script).
+$HelperSettingNames = @(
+    'LogFile', 'LegacyLogFile', 'LogDir', 'WorkRoot', 'LogPrefix', 'RunSuffix',
+    'UsbRootOverride', 'UsbPreferredPath', 'UsbFolderName', 'UsbExpectedSubfolders', 'UsbPollSeconds',
+    'MsiIdleWaitSeconds', 'MsiIdlePollSeconds',
+    'OfficeFolderName', 'OfficeSetupName', 'OfficeXmlName', 'OfficeCopySourceLocally', 'OfficeInjectLogging',
+    'OfficeOdtLogDir', 'OfficeMinFreeSpaceGB', 'OfficeActivate', 'OfficeSuccessCodes', 'OfficeRebootCodes',
+    'PicFolderName', 'PicInstallerName', 'PicArguments', 'PicDisplayNamePattern', 'PicCopyLocal',
+    'PicSuccessCodes', 'PicRebootCodes',
+    'ICamUninstallPatterns', 'ICamUsbFolderName', 'ICamAllowInternetFallback', 'ICamWorkDir', 'ICamWCUrl',
+    'ICamWCZipName', 'ICamWCExtractName', 'ICamWCMsiName', 'ICamWCMsiLog',
+    'ICamMsiSuccessCodes', 'ICamMsiRebootCodes', 'ICamMsiBusyCode', 'ICamDownloadAttempts',
+    'ICamDownloadPauseSeconds', 'ICamDownloadTimeoutSeconds', 'ICamMsiBusyRetries', 'ICamMsiBusyPauseSeconds',
+    'ICamValues'
+)
+
+# Functions copied into the retry helper (same code as this script uses).
+$HelperFunctionNames = @(
+    'Write-Log', 'Open-HklmView', 'Add-ComponentResult',
+    'Set-ICamValues', 'Test-ICamValues', 'Get-ICamClientMatch', 'Test-ICamWorkstationInstalled',
+    'Get-ICamDownload', 'Get-ICamMsiFromZip', 'Remove-ICamInstallFiles', 'Invoke-ICamMsi', 'Install-ICamWorkstation',
+    'Wait-ForMsiIdle', 'Get-FreeSpaceGB', 'Find-UsbRootOnce', 'Find-UsbRoot',
+    'Get-OfficeC2RInfo', 'Test-OfficeProductPresent', 'Update-OfficeConfigXml', 'Invoke-OfficeActivation', 'Install-Office',
+    'Get-PicMatch', 'Install-PrintInCity'
+)
+
+# Run state
+$script:Results       = [ordered]@{}
+$script:CurrentLog    = $null
+$script:UsbRootMethod = ''
+
 # ---------------------------------------------------------------------------
-# Logging
+# Logging and results
 # ---------------------------------------------------------------------------
 # Write-Host is used (rather than Write-Output) so that functions below can return
 # values without the log lines getting mixed in. In powershell.exe it still goes to stdout.
-function Write-Log($Msg) {
-    $line = "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Msg
-    try { Add-Content -Path $LogFile -Value $line -ErrorAction Stop } catch { }
+# Every line goes to the main log, to the legacy log in C:\Windows\Temp and, while a
+# component is running, to that component's own log ($script:CurrentLog).
+function Write-Log {
+    param([string]$Msg)
+    $line = "{0}  {1}{2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $LogPrefix, $Msg
+    foreach ($f in @($LogFile, $LegacyLogFile, $script:CurrentLog)) {
+        if ($f) { try { Add-Content -Path $f -Value $line -ErrorAction Stop } catch { } }
+    }
     Write-Host $line
+}
+
+# Records the outcome of one component. Status: Success, AlreadyInstalled, Skipped or Failed.
+function Add-ComponentResult {
+    param(
+        [string]$Name,
+        [string]$Status,
+        [object]$ExitCode = $null,
+        [string]$Detail = '',
+        [bool]$RebootNeeded = $false,
+        [string]$Source = ''
+    )
+    $script:Results[$Name] = [ordered]@{
+        Status       = $Status
+        ExitCode     = $ExitCode
+        Detail       = $Detail
+        RebootNeeded = $RebootNeeded
+        Source       = $Source
+        Log          = $script:CurrentLog
+    }
+    $codeText = ''
+    if ($null -ne $ExitCode) { $codeText = " (exit code $ExitCode)" }
+    $rebootText = ''
+    if ($RebootNeeded) { $rebootText = ' [reboot needed]' }
+    Write-Log "RESULT $($Name): $Status$codeText$rebootText - $Detail"
 }
 
 # ---------------------------------------------------------------------------
@@ -173,14 +345,16 @@ function Write-Log($Msg) {
 # programs. Registry32 = the same data as 32-bit programs see it, which on 64-bit Windows
 # is HKLM\SOFTWARE\WOW6432Node. Using the views explicitly means the result is the same
 # whether this script runs in 32-bit or 64-bit PowerShell.
-function Open-HklmView([string]$View) {
+function Open-HklmView {
+    param([string]$View)
     return [Microsoft.Win32.RegistryKey]::OpenBaseKey(
         [Microsoft.Win32.RegistryHive]::LocalMachine,
         [Microsoft.Win32.RegistryView]$View)
 }
 
 # Writes both iCAM values (REG_SZ) into both registry views, creating keys if missing.
-function Set-ICamValues([string]$AdminHost) {
+function Set-ICamValues {
+    param([string]$AdminHost)
     foreach ($view in 'Registry64', 'Registry32') {
         $base = $null
         try {
@@ -204,7 +378,8 @@ function Set-ICamValues([string]$AdminHost) {
 }
 
 # Returns $true only if all four values (2 values x 2 views) read back as $AdminHost.
-function Test-ICamValues([string]$AdminHost) {
+function Test-ICamValues {
+    param([string]$AdminHost)
     $allGood = $true
     foreach ($view in 'Registry64', 'Registry32') {
         $base = $null
@@ -260,8 +435,104 @@ function Get-ICamClientMatch {
     return $null
 }
 
+# Waits (up to $MsiIdleWaitSeconds) while more than one msiexec.exe process is running.
+# One msiexec.exe is normally just the idle Windows Installer service (ASSUMPTION carried
+# over from v2); more than one means an install is probably running. Never fails: if it is
+# still busy at the end it logs that and carries on (the iCAM MSI step also handles 1618).
+function Wait-ForMsiIdle {
+    param([string]$Context = '')
+    $deadline = (Get-Date).AddSeconds($MsiIdleWaitSeconds)
+    while ($true) {
+        $msi = @(Get-Process -Name msiexec -ErrorAction SilentlyContinue)
+        if ($msi.Count -le 1) { return $true }
+        if ((Get-Date) -ge $deadline) {
+            Write-Log "WARNING: $($msi.Count) msiexec.exe processes still running after $MsiIdleWaitSeconds seconds ($Context). Carrying on."
+            return $false
+        }
+        Write-Log "Waiting for another install to finish ($($msi.Count) msiexec.exe processes; $Context). Checking again in $MsiIdlePollSeconds seconds."
+        Start-Sleep -Seconds $MsiIdlePollSeconds
+    }
+}
+
+# Free space in GB on a drive such as 'C:'. Returns $null if it cannot be read.
+function Get-FreeSpaceGB {
+    param([string]$Drive)
+    try {
+        $di = New-Object System.IO.DriveInfo($Drive)
+        return [math]::Round($di.AvailableFreeSpace / 1GB, 1)
+    } catch {
+        return $null
+    }
+}
+
 # ---------------------------------------------------------------------------
-# iCAM Workstation Control Client install (version 3)
+# Imaging USB drive detection
+# ---------------------------------------------------------------------------
+
+# One detection pass. Returns the \Deepfreeze folder path, or $null. Sets
+# $script:UsbRootMethod to say how it was found.
+function Find-UsbRootOnce {
+    # 1. Explicit override
+    if ($UsbRootOverride) {
+        if (Test-Path -LiteralPath $UsbRootOverride -PathType Container) {
+            $script:UsbRootMethod = 'override'
+            return $UsbRootOverride
+        }
+        Write-Log "WARNING: UsbRootOverride '$UsbRootOverride' does not exist. Falling back to detection."
+    }
+    # 2. The usual place (E:\Deepfreeze)
+    if ($UsbPreferredPath -and (Test-Path -LiteralPath $UsbPreferredPath -PathType Container)) {
+        $script:UsbRootMethod = 'preferred path'
+        return $UsbPreferredPath
+    }
+    # 3. Scan the drives. Win32_LogicalDisk DriveType: 2 = removable, 3 = local disk,
+    #    5 = optical. Network drives (4) are left out on purpose: no share is used.
+    #    The system drive is left out too (a stray local \Deepfreeze folder is not the USB).
+    $letters = @()
+    try {
+        $disks = @(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction Stop | Where-Object { $_.DriveType -in 2, 3, 5 })
+        $letters = @($disks | ForEach-Object { $_.DeviceID })
+    } catch {
+        Write-Log "Win32_LogicalDisk query failed ($($_.Exception.Message)). Using Get-PSDrive instead."
+        $letters = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue |
+            Where-Object { $_.Root -match '^[A-Za-z]:\\$' -and -not $_.DisplayRoot } |
+            ForEach-Object { $_.Root.Substring(0, 2) })
+    }
+    $best = $null
+    $bestCount = 0
+    foreach ($l in $letters) {
+        if ($l -ieq $env:SystemDrive) { continue }
+        $cand = $l + '\' + $UsbFolderName
+        if (-not (Test-Path -LiteralPath $cand -PathType Container)) { continue }
+        $count = 0
+        foreach ($s in $UsbExpectedSubfolders) {
+            if (Test-Path -LiteralPath ($cand + '\' + $s) -PathType Container) { $count++ }
+        }
+        Write-Log "Found $cand with $count of $(@($UsbExpectedSubfolders).Count) expected subfolders."
+        if ($count -gt $bestCount) { $best = $cand; $bestCount = $count }
+    }
+    if ($best) {
+        $script:UsbRootMethod = 'drive scan'
+        return $best
+    }
+    return $null
+}
+
+# Finds the USB Deepfreeze folder, polling for up to $WaitSeconds. Returns the path or $null.
+function Find-UsbRoot {
+    param([int]$WaitSeconds = 0)
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    while ($true) {
+        $found = Find-UsbRootOnce
+        if ($found) { return $found }
+        if ((Get-Date) -ge $deadline) { return $null }
+        Write-Log "No Deepfreeze folder found yet. Checking again in $UsbPollSeconds seconds."
+        Start-Sleep -Seconds $UsbPollSeconds
+    }
+}
+
+# ---------------------------------------------------------------------------
+# iCAM Workstation Control Client install
 # ---------------------------------------------------------------------------
 
 # True if a Workstation Control Client entry is in the uninstall list.
@@ -272,7 +543,8 @@ function Test-ICamWorkstationInstalled {
 }
 
 # Downloads a file, retrying up to $ICamDownloadAttempts times. Returns $true on success.
-function Get-ICamDownload([string]$Url, [string]$OutFile) {
+function Get-ICamDownload {
+    param([string]$Url, [string]$OutFile)
     for ($i = 1; $i -le $ICamDownloadAttempts; $i++) {
         try {
             # Force TLS 1.2 (Windows PowerShell 5.1 may otherwise not offer it).
@@ -297,8 +569,30 @@ function Get-ICamDownload([string]$Url, [string]$OutFile) {
     return $false
 }
 
-# Removes the downloaded zip and the extracted folder.
-function Remove-ICamInstallFiles([string]$ZipPath, [string]$ExtractPath) {
+# Extracts a zip and returns the full path of the Workstation Control Client MSI inside it,
+# or $null (the reason is logged).
+function Get-ICamMsiFromZip {
+    param([string]$ZipPath, [string]$ExtractPath)
+    try {
+        if (Test-Path -LiteralPath $ExtractPath) { Remove-Item -LiteralPath $ExtractPath -Recurse -Force -ErrorAction SilentlyContinue }
+        Write-Log "Extracting $ZipPath to $ExtractPath"
+        Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractPath -Force -ErrorAction Stop
+        $msi = Get-ChildItem -LiteralPath $ExtractPath -Filter $ICamWCMsiName -Recurse -File -ErrorAction SilentlyContinue |
+               Select-Object -First 1
+        if (-not $msi) {
+            Write-Log "ERROR: MSI '$ICamWCMsiName' was not found in $ExtractPath."
+            return $null
+        }
+        return $msi.FullName
+    } catch {
+        Write-Log "ERROR extracting $($ZipPath): $($_.Exception.Message)"
+        return $null
+    }
+}
+
+# Removes the downloaded zip and the extracted folder (only ever the local work copies).
+function Remove-ICamInstallFiles {
+    param([string]$ZipPath, [string]$ExtractPath)
     foreach ($p in @($ZipPath, $ExtractPath)) {
         try {
             if ($p -and (Test-Path -LiteralPath $p)) {
@@ -313,7 +607,8 @@ function Remove-ICamInstallFiles([string]$ZipPath, [string]$ExtractPath) {
 
 # Runs msiexec silently with /norestart. If msiexec reports 1618 (another install is in
 # progress), waits and tries again. Returns the exit code.
-function Invoke-ICamMsi([string]$MsiPath, [string]$MsiLog) {
+function Invoke-ICamMsi {
+    param([string]$MsiPath, [string]$MsiLog)
     $msiArgs = '/i "{0}" /qn /norestart /L*v "{1}"' -f $MsiPath, $MsiLog
     $attempt = 0
     while ($true) {
@@ -332,73 +627,438 @@ function Invoke-ICamMsi([string]$MsiPath, [string]$MsiLog) {
     }
 }
 
-# Installs the Workstation Control Client if it is not already installed.
-# Returns a hashtable: Status = 'Disabled' | 'AlreadyInstalled' | 'Installed' |
-# 'InstalledRebootNeeded' | 'Failed'; RebootNeeded = $true/$false.
+# Installs the Workstation Control Client if it is not already installed. Source order:
+# USB MSI, USB zip, then (if allowed) the internet download. Records its own result.
 # Never throws and never restarts the PC.
-function Install-ICamWorkstation([string]$MsiLogPath) {
-    $result = @{ Status = 'Failed'; RebootNeeded = $false }
-    if (-not $InstallICamWorkstation) {
-        Write-Log 'InstallICamWorkstation is off. Not installing the iCAM Workstation Control Client.'
-        $result.Status = 'Disabled'
-        return $result
-    }
-    if (Test-ICamWorkstationInstalled) {
-        Write-Log 'Skipping the iCAM Workstation Control Client install because it is already installed.'
-        $result.Status = 'AlreadyInstalled'
-        return $result
-    }
-    Write-Log 'iCAM Workstation Control Client not detected. Starting the install.'
-
-    $zipPath     = Join-Path $ICamWorkDir $ICamWCZipName
-    $extractPath = Join-Path $ICamWorkDir $ICamWCExtractName
+function Install-ICamWorkstation {
+    param([string]$UsbRoot = '')
+    $script:CurrentLog = $LogDir + '\iCAM' + $RunSuffix + '.log'
+    Write-Log '--- iCAM Workstation Control Client ---'
+    $msiLogPath  = $ICamWCMsiLog -replace '\.log$', ($RunSuffix + '.log')
+    $zipPath     = $ICamWorkDir + '\' + $ICamWCZipName
+    $extractPath = $ICamWorkDir + '\' + $ICamWCExtractName
     try {
+        if (Test-ICamWorkstationInstalled) {
+            Add-ComponentResult -Name 'ICam' -Status 'AlreadyInstalled' -Detail 'Workstation Control Client already in the uninstall list; install skipped.'
+            return
+        }
+        Write-Log 'iCAM Workstation Control Client not detected. Starting the install.'
         if (-not (Test-Path -LiteralPath $ICamWorkDir)) { New-Item -Path $ICamWorkDir -ItemType Directory -Force | Out-Null }
 
-        if (-not (Get-ICamDownload $ICamWCUrl $zipPath)) {
-            Write-Log "ERROR: could not download $ICamWCUrl after $ICamDownloadAttempts attempts."
-            return $result
+        $msiPath = $null
+        $source  = ''
+        # --- 1. USB ---
+        if ($UsbRoot) {
+            $usbDir = $UsbRoot + '\' + $ICamUsbFolderName
+            if (Test-Path -LiteralPath $usbDir -PathType Container) {
+                $usbMsi = Get-ChildItem -LiteralPath $usbDir -Filter $ICamWCMsiName -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($usbMsi) {
+                    $msiPath = $usbMsi.FullName
+                    $source  = 'USB (MSI)'
+                } else {
+                    $usbZip = Get-ChildItem -LiteralPath $usbDir -Filter $ICamWCZipName -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($usbZip) {
+                        Write-Log "Using the zip on the USB: $($usbZip.FullName)"
+                        $msiPath = Get-ICamMsiFromZip $usbZip.FullName $extractPath
+                        if ($msiPath) { $source = 'USB (zip)' } else { Write-Log 'The USB zip did not give a usable MSI.' }
+                    } else {
+                        Write-Log "Neither '$ICamWCMsiName' nor '$ICamWCZipName' was found in $usbDir."
+                    }
+                }
+            } else {
+                Write-Log "No iCAM folder on the USB ($usbDir)."
+            }
+        } else {
+            Write-Log 'No USB Deepfreeze folder available for iCAM.'
         }
-
-        if (Test-Path -LiteralPath $extractPath) { Remove-Item -LiteralPath $extractPath -Recurse -Force -ErrorAction SilentlyContinue }
-        Write-Log "Extracting $zipPath to $extractPath"
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractPath -Force -ErrorAction Stop
-
-        $msi = Get-ChildItem -LiteralPath $extractPath -Filter $ICamWCMsiName -Recurse -File -ErrorAction SilentlyContinue |
-               Select-Object -First 1
-        if (-not $msi) {
-            Write-Log "ERROR: MSI '$ICamWCMsiName' was not found in $extractPath."
-            return $result
+        # --- 2. Internet fallback ---
+        if (-not $msiPath) {
+            if (-not $ICamAllowInternetFallback) {
+                Add-ComponentResult -Name 'ICam' -Status 'Failed' -Detail 'No iCAM installer on the USB and the internet fallback is switched off.'
+                return
+            }
+            Write-Log "Falling back to the internet download: $ICamWCUrl"
+            if (-not (Get-ICamDownload $ICamWCUrl $zipPath)) {
+                Add-ComponentResult -Name 'ICam' -Status 'Failed' -Detail "Could not download $ICamWCUrl after $ICamDownloadAttempts attempts." -Source 'Internet'
+                return
+            }
+            $msiPath = Get-ICamMsiFromZip $zipPath $extractPath
+            $source  = 'Internet'
+            if (-not $msiPath) {
+                Add-ComponentResult -Name 'ICam' -Status 'Failed' -Detail 'Downloaded zip did not contain the expected MSI.' -Source $source
+                return
+            }
         }
-        Write-Log "Found MSI: $($msi.FullName)"
-        Write-Log "MSI log will be written to $MsiLogPath"
+        Write-Log "iCAM install source used: $source"
+        Write-Log "MSI: $msiPath"
+        Write-Log "MSI log will be written to $msiLogPath"
 
-        $code = Invoke-ICamMsi $msi.FullName $MsiLogPath
+        $null = Wait-ForMsiIdle 'before the iCAM install'
+        $code = Invoke-ICamMsi $msiPath $msiLogPath
 
+        $reboot = $false
         if ($ICamMsiSuccessCodes -contains $code) {
-            $result.Status = 'Installed'
+            $status = 'Success'
         } elseif ($ICamMsiRebootCodes -contains $code) {
-            $result.Status = 'InstalledRebootNeeded'
-            $result.RebootNeeded = $true
+            $status = 'Success'
+            $reboot = $true
             Write-Log "The MSI reported that a reboot is needed (exit code $code). It will be handled by the single restart at the end."
         } else {
-            Write-Log "ERROR: iCAM Workstation Control Client install failed with msiexec exit code $code. See MSI log: $MsiLogPath"
-            return $result
+            Add-ComponentResult -Name 'ICam' -Status 'Failed' -ExitCode $code -Detail "msiexec failed. See MSI log: $msiLogPath" -Source $source
+            return
         }
-
         # Confirm it now appears in the uninstall list (a reboot-needed install may only
         # show up after the restart, which is logged but not treated as a failure).
         if (Test-ICamWorkstationInstalled) {
-            Write-Log "iCAM Workstation Control Client install finished: $($result.Status)."
+            $detail = "Installed. MSI log: $msiLogPath"
         } else {
-            Write-Log "Warning: msiexec reported success (exit code $code) but the iCAM Workstation Control Client is not in the uninstall list yet. See MSI log: $MsiLogPath"
+            $detail = "msiexec reported success but the Workstation Control Client is not in the uninstall list yet (the DisplayName pattern is an unconfirmed assumption). MSI log: $msiLogPath"
+            Write-Log "Warning: $detail"
         }
-        return $result
+        Add-ComponentResult -Name 'ICam' -Status $status -ExitCode $code -Detail $detail -RebootNeeded $reboot -Source $source
     } catch {
-        Write-Log "ERROR installing the iCAM Workstation Control Client: $($_.Exception.Message)"
-        return $result
+        Add-ComponentResult -Name 'ICam' -Status 'Failed' -Detail "Unexpected error: $($_.Exception.Message)"
     } finally {
         Remove-ICamInstallFiles $zipPath $extractPath
+        $script:CurrentLog = $null
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Office LTSC 2024
+# ---------------------------------------------------------------------------
+
+# Reads HKLM\SOFTWARE\Microsoft\Office\ClickToRun\Configuration (64-bit view).
+# Returns @{ ProductReleaseIds; VersionToReport } or $null if the key is not there.
+function Get-OfficeC2RInfo {
+    $base = $null
+    try {
+        $base = Open-HklmView 'Registry64'
+        $k = $base.OpenSubKey('SOFTWARE\Microsoft\Office\ClickToRun\Configuration')
+        if (-not $k) { return $null }
+        $info = @{
+            ProductReleaseIds = [string]$k.GetValue('ProductReleaseIds')
+            VersionToReport   = [string]$k.GetValue('VersionToReport')
+        }
+        $k.Close()
+        return $info
+    } catch {
+        Write-Log "ERROR reading the ClickToRun configuration: $($_.Exception.Message)"
+        return $null
+    } finally {
+        if ($base) { $base.Close() }
+    }
+}
+
+# True if every product ID from configuration.xml appears in ProductReleaseIds.
+# If no product IDs are known it returns $false (it cannot confirm anything).
+function Test-OfficeProductPresent {
+    param([string[]]$ProductIds)
+    $ids = @($ProductIds | Where-Object { $_ })
+    if ($ids.Count -eq 0) { return $false }
+    $info = Get-OfficeC2RInfo
+    if ((-not $info) -or (-not $info.ProductReleaseIds)) { return $false }
+    $have = @($info.ProductReleaseIds -split '[,;\s]+' | Where-Object { $_ })
+    foreach ($id in $ids) {
+        if ($have -notcontains $id) { return $false }
+    }
+    return $true
+}
+
+# Reads configuration.xml. If $LocalXml is given, also writes a modified local copy:
+#  - Add SourcePath is set to $SourceDir when $HasData is true (the USB folder holds
+#    Office\Data), so setup does not fall back to an old network path. Otherwise it is
+#    left exactly as it is.
+#  - A Logging element is added if the xml has none and $OfficeInjectLogging is on.
+# Returns @{ Ok; Error; ProductIds; OriginalSourcePath; NewSourcePath; LoggingPath }.
+# ASSUMPTIONS (ODT behaviour as described by Usman's brief, not tested here): the root is
+# <Configuration> with <Add> and <Product ID="..."> inside it; the Add SourcePath attribute
+# is the folder that holds the Office\Data folder; the order of child elements does not matter.
+function Update-OfficeConfigXml {
+    param([string]$SourceXml, [string]$LocalXml, [string]$SourceDir, [bool]$HasData)
+    $r = @{ Ok = $false; Error = ''; ProductIds = @(); OriginalSourcePath = ''; NewSourcePath = ''; LoggingPath = '' }
+    try {
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.Load($SourceXml)
+        $cfg = $doc.DocumentElement
+        if ((-not $cfg) -or ($cfg.Name -ne 'Configuration')) { throw 'The root element is not <Configuration>.' }
+        $ids = @()
+        foreach ($p in $cfg.SelectNodes('Add/Product')) {
+            $id = $p.GetAttribute('ID')
+            if ($id) { $ids += $id }
+        }
+        $r.ProductIds = $ids
+        $add = $cfg.SelectSingleNode('Add')
+        if ($add) {
+            $r.OriginalSourcePath = $add.GetAttribute('SourcePath')
+            $r.NewSourcePath      = $r.OriginalSourcePath
+        }
+        $existing = $cfg.SelectSingleNode('Logging')
+        if ($existing) { $r.LoggingPath = $existing.GetAttribute('Path') }
+        if (-not $LocalXml) {
+            $r.Ok = $true
+            return $r
+        }
+        if ($add -and $HasData) {
+            $add.SetAttribute('SourcePath', $SourceDir)
+            $r.NewSourcePath = $SourceDir
+        }
+        if ((-not $existing) -and $OfficeInjectLogging) {
+            $el = $doc.CreateElement('Logging')
+            $el.SetAttribute('Level', 'Standard')
+            $el.SetAttribute('Path', $OfficeOdtLogDir)
+            [void]$cfg.AppendChild($el)
+            $r.LoggingPath = $OfficeOdtLogDir
+        }
+        $ws = New-Object System.Xml.XmlWriterSettings
+        $ws.Encoding = New-Object System.Text.UTF8Encoding($false)
+        $ws.Indent = $true
+        $w = [System.Xml.XmlWriter]::Create($LocalXml, $ws)
+        try { $doc.Save($w) } finally { $w.Close() }
+        $r.Ok = $true
+    } catch {
+        $r.Error = $_.Exception.Message
+    }
+    return $r
+}
+
+# Activates Office through OSPP.VBS and logs the licence status. Returns $true if the
+# status output says licensed, $false if not, $null if OSPP.VBS was not found.
+# The full output goes to Office-OSPP.log (it can show part of the product key, so only the
+# licence name and status lines are copied into the main log).
+# ASSUMPTION: OSPP /dstatus prints lines such as "LICENSE NAME:" and "LICENSE STATUS:  ---LICENSED---".
+function Invoke-OfficeActivation {
+    $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+    $ospp = @(($env:ProgramFiles + '\Microsoft Office\Office16\OSPP.VBS'),
+              ($pf86 + '\Microsoft Office\Office16\OSPP.VBS')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $ospp) {
+        Write-Log 'WARNING: OSPP.VBS not found - activation not checked.'
+        return $null
+    }
+    $osppLog = $LogDir + '\Office-OSPP' + $RunSuffix + '.log'
+    Write-Log "Activating Office with $ospp (output: $osppLog)"
+    try {
+        "{0}  cscript OSPP.VBS /act" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Out-File -FilePath $osppLog -Append -Encoding ASCII
+        $act = & cscript.exe //nologo $ospp /act 2>&1
+        $act | Out-File -FilePath $osppLog -Append -Encoding ASCII
+        "{0}  cscript OSPP.VBS /dstatus" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Out-File -FilePath $osppLog -Append -Encoding ASCII
+        $status = & cscript.exe //nologo $ospp /dstatus 2>&1
+        $status | Out-File -FilePath $osppLog -Append -Encoding ASCII
+        foreach ($l in @($status | Where-Object { $_ -match 'LICENSE NAME|LICENSE STATUS|ERROR' })) { Write-Log "OSPP: $l" }
+        $text = $status | Out-String
+        return [bool]($text -match '---LICENSED---')
+    } catch {
+        Write-Log "ERROR running OSPP.VBS: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Installs Office LTSC 2024 from the USB. Records its own result. Never throws.
+function Install-Office {
+    param([string]$UsbRoot = '')
+    $script:CurrentLog = $LogDir + '\Office' + $RunSuffix + '.log'
+    Write-Log '--- Office LTSC Professional Plus 2024 ---'
+    $workDir  = $WorkRoot + '\Office'
+    $localXml = $workDir + '\' + $OfficeXmlName
+    $localSrc = $workDir + '\Source'
+    try {
+        if (-not $UsbRoot) {
+            Add-ComponentResult -Name 'Office' -Status 'Failed' -Detail 'The USB Deepfreeze folder was not found, so there is no Office source.'
+            return
+        }
+        $src      = $UsbRoot + '\' + $OfficeFolderName
+        $setupSrc = $src + '\' + $OfficeSetupName
+        $xmlSrc   = $src + '\' + $OfficeXmlName
+        foreach ($f in @($setupSrc, $xmlSrc)) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
+                Add-ComponentResult -Name 'Office' -Status 'Failed' -Detail "Not found: $f" -Source $src
+                return
+            }
+        }
+        $hasData = Test-Path -LiteralPath ($src + '\Office\Data') -PathType Container
+        Write-Log "Office source folder: $src (Office\Data present: $hasData)"
+
+        $probe = Update-OfficeConfigXml -SourceXml $xmlSrc -LocalXml '' -SourceDir $src -HasData $hasData
+        if (-not $probe.Ok) {
+            Add-ComponentResult -Name 'Office' -Status 'Failed' -Detail "Could not read $($xmlSrc): $($probe.Error)" -Source $src
+            return
+        }
+        Write-Log "Products in configuration.xml: $((@($probe.ProductIds)) -join ', ')"
+
+        $licensed = $null
+        if (Test-OfficeProductPresent $probe.ProductIds) {
+            $info = Get-OfficeC2RInfo
+            Write-Log "ClickToRun already shows the product(s): $($info.ProductReleaseIds) version $($info.VersionToReport). Install skipped."
+            if ($OfficeActivate) { $licensed = Invoke-OfficeActivation }
+            Add-ComponentResult -Name 'Office' -Status 'AlreadyInstalled' -Detail "ProductReleaseIds $($info.ProductReleaseIds), version $($info.VersionToReport). Activation confirmed: $licensed" -Source $src
+            return
+        }
+
+        $free = Get-FreeSpaceGB $env:SystemDrive
+        Write-Log "Free space on $($env:SystemDrive): $free GB (minimum for Office: $OfficeMinFreeSpaceGB GB)"
+        if (($null -ne $free) -and ($free -lt $OfficeMinFreeSpaceGB)) {
+            Add-ComponentResult -Name 'Office' -Status 'Failed' -Detail "Only $free GB free on $($env:SystemDrive); $OfficeMinFreeSpaceGB GB needed (OfficeMinFreeSpaceGB)." -Source $src
+            return
+        }
+        $null = Wait-ForMsiIdle 'before the Office install'
+
+        if (-not (Test-Path -LiteralPath $workDir)) { New-Item -Path $workDir -ItemType Directory -Force | Out-Null }
+        $sourceDir = $src
+        $setupExe  = $setupSrc
+        if ($OfficeCopySourceLocally) {
+            Write-Log "Copying the Office folder to $localSrc (OfficeCopySourceLocally is on)..."
+            Copy-Item -LiteralPath $src -Destination $localSrc -Recurse -Force -ErrorAction Stop
+            $sourceDir = $localSrc
+            $setupExe  = $localSrc + '\' + $OfficeSetupName
+        }
+
+        $upd = Update-OfficeConfigXml -SourceXml ($sourceDir + '\' + $OfficeXmlName) -LocalXml $localXml -SourceDir $sourceDir -HasData $hasData
+        if (-not $upd.Ok) {
+            Add-ComponentResult -Name 'Office' -Status 'Failed' -Detail "Could not prepare the local configuration.xml: $($upd.Error)" -Source $src
+            return
+        }
+        $origText = $upd.OriginalSourcePath
+        if (-not $origText) { $origText = '(none)' }
+        $newText = $upd.NewSourcePath
+        if (-not $newText) { $newText = '(none - ODT uses the folder setup.exe is in)' }
+        Write-Log "configuration.xml SourcePath: original = $origText ; new = $newText"
+        if (-not $hasData) {
+            Write-Log "WARNING: there is no Office\Data folder in $sourceDir, so SourcePath was left as it is. Setup may try to download Office from the Microsoft CDN, or use whatever SourcePath the xml has."
+            if ($upd.OriginalSourcePath -like '\\*') {
+                Write-Log "WARNING: the xml SourcePath is a network path ($($upd.OriginalSourcePath)). This script is meant to avoid the old network share."
+            }
+        }
+        if ($upd.LoggingPath) {
+            Write-Log "ODT logs go to: $($upd.LoggingPath) (Logging element in the xml)"
+        } else {
+            Write-Log 'ODT logs: no Logging element, so ODT writes to the temp folder of the account running it, which is C:\Windows\Temp for SYSTEM (ASSUMPTION from the brief).'
+        }
+        if ($upd.LoggingPath -and (-not (Test-Path -LiteralPath $upd.LoggingPath))) {
+            New-Item -Path $upd.LoggingPath -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+
+        $argText = '/configure "' + $localXml + '"'
+        Write-Log "Running: $setupExe $argText"
+        $p = Start-Process -FilePath $setupExe -ArgumentList $argText -Wait -PassThru -ErrorAction Stop
+        $code = $p.ExitCode
+        Write-Log "setup.exe exit code: $code"
+
+        $reboot = $false
+        if ($OfficeRebootCodes -contains $code) {
+            $reboot = $true
+            Write-Log "setup.exe reported that a reboot is needed (exit code $code). It will be handled by the single restart at the end."
+        } elseif ($OfficeSuccessCodes -notcontains $code) {
+            Add-ComponentResult -Name 'Office' -Status 'Failed' -ExitCode $code -Detail "setup.exe failed. See the ODT logs ($($upd.LoggingPath)) or C:\Windows\Temp." -Source $src
+            return
+        }
+
+        $info = Get-OfficeC2RInfo
+        if ($info) { Write-Log "Installed: $($info.ProductReleaseIds)  Version: $($info.VersionToReport)" }
+        if (-not (Test-OfficeProductPresent $probe.ProductIds)) {
+            Add-ComponentResult -Name 'Office' -Status 'Failed' -ExitCode $code -Detail 'setup.exe finished but the product is not shown in HKLM\SOFTWARE\Microsoft\Office\ClickToRun\Configuration (ProductReleaseIds).' -Source $src
+            return
+        }
+        if ($OfficeActivate) { $licensed = Invoke-OfficeActivation }
+        if ($licensed -ne $true -and $OfficeActivate) {
+            Write-Log "WARNING: Office is installed but licensed status was not confirmed (see $LogDir\Office-OSPP$RunSuffix.log). Activation may need internet access."
+        }
+        Add-ComponentResult -Name 'Office' -Status 'Success' -ExitCode $code -Detail "ProductReleaseIds $($info.ProductReleaseIds), version $($info.VersionToReport). Activation confirmed: $licensed" -RebootNeeded $reboot -Source $src
+    } catch {
+        Add-ComponentResult -Name 'Office' -Status 'Failed' -Detail "Unexpected error: $($_.Exception.Message)"
+    } finally {
+        # The local xml copy may contain the MAK product key, so it is always removed.
+        foreach ($f in @($localXml, $localSrc)) {
+            try { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force -ErrorAction Stop } }
+            catch { Write-Log "Warning: could not remove $f : $($_.Exception.Message)" }
+        }
+        $script:CurrentLog = $null
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Print In City
+# ---------------------------------------------------------------------------
+
+# Looks for Print In City in both uninstall views (DisplayName matches
+# $PicDisplayNamePattern, the same regex as Usman's old script). Returns "name version" or $null.
+function Get-PicMatch {
+    foreach ($view in 'Registry64', 'Registry32') {
+        $base = $null
+        try {
+            $base = Open-HklmView $view
+            $uninst = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+            if (-not $uninst) { continue }
+            foreach ($sub in $uninst.GetSubKeyNames()) {
+                $sk = $uninst.OpenSubKey($sub)
+                if (-not $sk) { continue }
+                $dn  = $sk.GetValue('DisplayName')
+                $ver = $sk.GetValue('DisplayVersion')
+                $sk.Close()
+                if ($dn -and ($dn -match $PicDisplayNamePattern)) { return "$dn $ver ($view)" }
+            }
+        } catch {
+            Write-Log "ERROR searching uninstall list in $($view): $($_.Exception.Message)"
+        } finally {
+            if ($base) { $base.Close() }
+        }
+    }
+    return $null
+}
+
+# Installs Print In City from the USB. Records its own result. Never throws.
+function Install-PrintInCity {
+    param([string]$UsbRoot = '')
+    $script:CurrentLog = $LogDir + '\PrintInCity' + $RunSuffix + '.log'
+    Write-Log '--- Print In City ---'
+    $workDir = $WorkRoot + '\PrintInCity'
+    try {
+        $m = Get-PicMatch
+        if ($m) {
+            Add-ComponentResult -Name 'PrintInCity' -Status 'AlreadyInstalled' -Detail "Already installed: $m. Install skipped."
+            return
+        }
+        if (-not $UsbRoot) {
+            Add-ComponentResult -Name 'PrintInCity' -Status 'Failed' -Detail 'The USB Deepfreeze folder was not found, so there is no Print In City installer.'
+            return
+        }
+        $src = $UsbRoot + '\' + $PicFolderName + '\' + $PicInstallerName
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+            Add-ComponentResult -Name 'PrintInCity' -Status 'Failed' -Detail "Not found: $src" -Source $src
+            return
+        }
+        $null = Wait-ForMsiIdle 'before the Print In City install'
+        $exe = $src
+        if ($PicCopyLocal) {
+            if (-not (Test-Path -LiteralPath $workDir)) { New-Item -Path $workDir -ItemType Directory -Force | Out-Null }
+            Copy-Item -LiteralPath $src -Destination $workDir -Force -ErrorAction Stop
+            $exe = $workDir + '\' + $PicInstallerName
+            Write-Log "Copied $PicInstallerName to $workDir"
+        }
+        Write-Log "Running: $exe $PicArguments"
+        $p = Start-Process -FilePath $exe -ArgumentList $PicArguments -Wait -PassThru -ErrorAction Stop
+        $code = $p.ExitCode
+        Write-Log "Installer exit code: $code"
+        $reboot = $false
+        if ($PicRebootCodes -contains $code) {
+            $reboot = $true
+            Write-Log "The installer reported that a reboot is needed (exit code $code). It will be handled by the single restart at the end."
+        } elseif ($PicSuccessCodes -notcontains $code) {
+            Add-ComponentResult -Name 'PrintInCity' -Status 'Failed' -ExitCode $code -Detail 'The installer returned an unexpected exit code (it may write no log of its own).' -Source $src
+            return
+        }
+        $m = Get-PicMatch
+        if ($m) {
+            Add-ComponentResult -Name 'PrintInCity' -Status 'Success' -ExitCode $code -Detail "Installed: $m" -RebootNeeded $reboot -Source $src
+        } else {
+            Write-Log 'WARNING: Print In City not found in installed programs - check manually.'
+            Add-ComponentResult -Name 'PrintInCity' -Status 'Success' -ExitCode $code -Detail 'Installer exit code was fine but Print In City was not found in installed programs (unverified - check manually).' -RebootNeeded $reboot -Source $src
+        }
+    } catch {
+        Add-ComponentResult -Name 'PrintInCity' -Status 'Failed' -Detail "Unexpected error: $($_.Exception.Message)"
+    } finally {
+        try { if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction Stop } }
+        catch { Write-Log "Warning: could not remove $workDir : $($_.Exception.Message)" }
+        $script:CurrentLog = $null
     }
 }
 
@@ -433,198 +1093,65 @@ function Wait-ForQuietSystem {
     }
 }
 
-# Writes the helper script (with the admin hostname baked in) and registers the task.
-# Returns $true if the task was registered.
-function Register-ICamRegFix([string]$AdminHost) {
+# ---------------------------------------------------------------------------
+# Retry task
+# ---------------------------------------------------------------------------
+
+# Turns a setting value into PowerShell source text (strings, numbers, booleans, arrays and
+# hashtables only).
+function ConvertTo-PsLiteral {
+    param($Value)
+    if ($null -eq $Value) { return '$null' }
+    if ($Value -is [bool]) { if ($Value) { return '$true' } else { return '$false' } }
+    if (($Value -is [int]) -or ($Value -is [long]) -or ($Value -is [double])) { return [string]$Value }
+    if ($Value -is [hashtable]) {
+        $pairs = @($Value.Keys | ForEach-Object { $_ + ' = ' + (ConvertTo-PsLiteral $Value[$_]) })
+        return '@{ ' + ($pairs -join '; ') + ' }'
+    }
+    if ($Value -is [array]) {
+        $items = @($Value | ForEach-Object { ConvertTo-PsLiteral $_ })
+        return '@(' + ($items -join ', ') + ')'
+    }
+    return "'" + (([string]$Value) -replace "'", "''") + "'"
+}
+
+# Builds the text of the retry helper: the settings it needs, the same install functions
+# this script uses, and a small main section. Nothing here touches the PC.
+function New-RegFixHelperText {
+    param([string]$AdminHost, [string[]]$Pending)
     # ---- helper script text (single-quoted here-string: nothing is expanded here) ----
     $template = @'
-# iCAM install retry and registry re-apply helper (version 3). Written by
-# Set-ComputerNameFromSerial.ps1. Runs as SYSTEM from the scheduled task. If the iCAM
-# Workstation Control Client is not detected it tries to install it again (never
-# restarting the PC), then re-applies the registry values. Removes itself once the client
-# is detected and both registry values read back correctly, or after the give-up limit.
+# Install retry and registry re-apply helper (version 4). Written by
+# Set-ComputerNameFromSerial.ps1. Runs as SYSTEM from the scheduled task.
+# It re-tries only what the main script reported as missing (Pending below):
+#   ICam        - iCAM Workstation Control Client (USB if present, otherwise the internet)
+#   Office      - only when the imaging USB is found during this run
+#   PrintInCity - only when the imaging USB is found during this run
+# and re-applies the iCAM registry values if an admin host is set. It never restarts the PC.
+# It removes itself once everything it was asked to fix is done, or after the give-up limit.
+
+# ----- settings copied from the main script -----
+%%SETTINGS%%
+
+# ----- helper settings -----
 $AdminHost      = '%%ADMINHOST%%'
 $TaskName       = '%%TASKNAME%%'
-$Patterns       = @(%%PATTERNS%%)
+$Pending        = @(%%PENDING%%)
 $GiveUpDays     = %%GIVEUPDAYS%%
 $GiveUpRuns     = %%GIVEUPRUNS%%
-$LogFile        = '%%LOGFILE%%'
 $HelperFile     = $MyInvocation.MyCommand.Path
 $CounterFile    = '%%COUNTER%%'
-# Version 3: iCAM Workstation Control Client install settings (baked in by the main script)
-$InstallClient  = %%INSTALLCLIENT%%
-$WorkDir        = '%%WORKDIR%%'
-$WCUrl          = '%%WCURL%%'
-$WCZipName      = '%%WCZIP%%'
-$WCExtractName  = '%%WCEXTRACT%%'
-$WCMsiName      = '%%WCMSINAME%%'
-$WCMsiLogBase   = '%%WCMsiLog%%'
-$DownloadAttempts = %%DLATTEMPTS%%
-$DownloadPauseSeconds = %%DLPAUSE%%
-$DownloadTimeoutSeconds = %%DLTIMEOUT%%
-$MsiBusyRetries = %%BUSYRETRIES%%
-$MsiBusyPauseSeconds = %%BUSYPAUSE%%
-$Values = @(
-    @{ SubKey = 'SOFTWARE\Insight Media\Cafe Client';  Name = 'ServerAddress' },
-    @{ SubKey = 'SOFTWARE\Insight Media\Print Client'; Name = 'Server IP' }
-)
+$LogPrefix      = '[RegFix] '
+$script:Results       = [ordered]@{}
+$script:CurrentLog    = $null
+$script:UsbRootMethod = ''
 
-function Write-Log($Msg) {
-    $line = "{0}  [RegFix] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Msg
-    try { Add-Content -Path $LogFile -Value $line -ErrorAction Stop } catch { }
-}
-
-function Open-HklmView([string]$View) {
-    return [Microsoft.Win32.RegistryKey]::OpenBaseKey(
-        [Microsoft.Win32.RegistryHive]::LocalMachine,
-        [Microsoft.Win32.RegistryView]$View)
-}
-
-function Set-Values {
-    foreach ($view in 'Registry64', 'Registry32') {
-        $base = $null
-        try {
-            $base = Open-HklmView $view
-            foreach ($v in $Values) {
-                try {
-                    $key = $base.CreateSubKey($v.SubKey)
-                    $key.SetValue($v.Name, $AdminHost, [Microsoft.Win32.RegistryValueKind]::String)
-                    $key.Close()
-                } catch {
-                    Write-Log "ERROR setting [$view] HKLM\$($v.SubKey)\$($v.Name): $($_.Exception.Message)"
-                }
-            }
-        } catch {
-            Write-Log "ERROR opening registry view $($view): $($_.Exception.Message)"
-        } finally {
-            if ($base) { $base.Close() }
-        }
-    }
-}
-
-function Test-Values {
-    $allGood = $true
-    foreach ($view in 'Registry64', 'Registry32') {
-        $base = $null
-        try {
-            $base = Open-HklmView $view
-            foreach ($v in $Values) {
-                $actual = $null
-                $key = $base.OpenSubKey($v.SubKey)
-                if ($key) { $actual = $key.GetValue($v.Name); $key.Close() }
-                if ($actual -ne $AdminHost) {
-                    Write-Log "Read-back mismatch [$view] HKLM\$($v.SubKey)\$($v.Name): expected '$AdminHost', found '$actual'"
-                    $allGood = $false
-                }
-            }
-        } catch {
-            Write-Log "ERROR reading registry view $($view): $($_.Exception.Message)"
-            $allGood = $false
-        } finally {
-            if ($base) { $base.Close() }
-        }
-    }
-    return $allGood
-}
-
-function Get-ClientMatch {
-    foreach ($view in 'Registry64', 'Registry32') {
-        $base = $null
-        try {
-            $base = Open-HklmView $view
-            $uninst = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
-            if (-not $uninst) { continue }
-            foreach ($sub in $uninst.GetSubKeyNames()) {
-                $sk = $uninst.OpenSubKey($sub)
-                if (-not $sk) { continue }
-                $dn = $sk.GetValue('DisplayName')
-                $sk.Close()
-                if (-not $dn) { continue }
-                foreach ($p in $Patterns) {
-                    if ($dn -like $p) { return "$dn (pattern $p, $view)" }
-                }
-            }
-        } catch {
-            Write-Log "ERROR searching uninstall list in $($view): $($_.Exception.Message)"
-        } finally {
-            if ($base) { $base.Close() }
-        }
-    }
-    return $null
-}
-
-# Version 3: download with retries. Returns $true on success.
-function Get-Download([string]$Url, [string]$OutFile) {
-    for ($i = 1; $i -le $DownloadAttempts; $i++) {
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
-            Write-Log "Downloading $Url (attempt $i of $DownloadAttempts)..."
-            $ProgressPreference = 'SilentlyContinue'
-            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $DownloadTimeoutSeconds -ErrorAction Stop
-            if ((Test-Path -LiteralPath $OutFile) -and ((Get-Item -LiteralPath $OutFile).Length -gt 0)) {
-                Write-Log "Downloaded $OutFile."
-                return $true
-            }
-            Write-Log "Download attempt $i produced no file."
-        } catch {
-            Write-Log "Download attempt $i failed: $($_.Exception.Message)"
-        }
-        if ($i -lt $DownloadAttempts) { Start-Sleep -Seconds $DownloadPauseSeconds }
-    }
-    return $false
-}
-
-# Version 3: tries to install the iCAM Workstation Control Client. Only called when it is
-# not detected in the uninstall list, so it is safe to run again. Never restarts the PC
-# (msiexec /qn /norestart). Never throws.
-function Install-Client([int]$RunNumber) {
-    $zipPath     = Join-Path $WorkDir $WCZipName
-    $extractPath = Join-Path $WorkDir $WCExtractName
-    $msiLog      = $WCMsiLogBase -replace '\.log$', ("-RegFix-run{0}.log" -f $RunNumber)
-    try {
-        if (-not (Test-Path -LiteralPath $WorkDir)) { New-Item -Path $WorkDir -ItemType Directory -Force | Out-Null }
-        if (-not (Get-Download $WCUrl $zipPath)) {
-            Write-Log "ERROR: could not download $WCUrl."
-            return
-        }
-        if (Test-Path -LiteralPath $extractPath) { Remove-Item -LiteralPath $extractPath -Recurse -Force -ErrorAction SilentlyContinue }
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractPath -Force -ErrorAction Stop
-        $msi = Get-ChildItem -LiteralPath $extractPath -Filter $WCMsiName -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $msi) {
-            Write-Log "ERROR: MSI '$WCMsiName' was not found in $extractPath."
-            return
-        }
-        $msiArgs = '/i "{0}" /qn /norestart /L*v "{1}"' -f $msi.FullName, $msiLog
-        $attempt = 0
-        while ($true) {
-            $attempt++
-            Write-Log "Running: msiexec.exe $msiArgs"
-            $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru -ErrorAction Stop
-            $code = $p.ExitCode
-            Write-Log "msiexec exit code: $code (MSI log: $msiLog)"
-            if ($code -ne 1618 -or $attempt -gt $MsiBusyRetries) { break }
-            Write-Log "Another installation is in progress (1618). Trying again in $MsiBusyPauseSeconds seconds."
-            Start-Sleep -Seconds $MsiBusyPauseSeconds
-        }
-        if ($code -eq 0) {
-            Write-Log 'iCAM Workstation Control Client installed.'
-        } elseif ($code -eq 1641 -or $code -eq 3010) {
-            Write-Log "iCAM Workstation Control Client installed; the MSI asked for a reboot (exit code $code). Not restarting from the retry task; it takes effect at the next restart."
-        } else {
-            Write-Log "ERROR: iCAM Workstation Control Client install failed with msiexec exit code $code. See MSI log: $msiLog"
-        }
-    } catch {
-        Write-Log "ERROR installing the iCAM Workstation Control Client: $($_.Exception.Message)"
-    } finally {
-        foreach ($f in @($zipPath, $extractPath)) {
-            try { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force -ErrorAction Stop } } catch { Write-Log "Warning: could not remove $f : $($_.Exception.Message)" }
-        }
-    }
-}
+# ----- functions copied from the main script -----
+%%FUNCTIONS%%
 
 # Removes the scheduled task(s), the counter file and this helper.
-function Remove-Self([string]$Why) {
+function Remove-Self {
+    param([string]$Why)
     Write-Log "Removing scheduled task, counter file and helper. Reason: $Why"
     try { Remove-Item -Path $CounterFile -Force -ErrorAction Stop } catch { Write-Log "Could not remove counter file: $($_.Exception.Message)" }
     $removed = $false
@@ -641,7 +1168,10 @@ function Remove-Self([string]$Why) {
 }
 
 # ----- main -----
-Write-Log "Run started. Admin host: $AdminHost"
+foreach ($d in @($LogDir, $WorkRoot)) {
+    if (-not (Test-Path -LiteralPath $d)) { try { New-Item -Path $d -ItemType Directory -Force | Out-Null } catch { } }
+}
+Write-Log "Run started. Admin host: '$AdminHost'. Pending: $($Pending -join ', ')"
 
 # Counter file: line 1 = first run (UTC, round-trip format), line 2 = number of runs so far.
 $first = (Get-Date).ToUniversalTime()
@@ -663,71 +1193,109 @@ try {
 } catch {
     Write-Log "Could not write counter file: $($_.Exception.Message)"
 }
+$RunSuffix = '-retry' + $runs
 $ageDays = ((Get-Date).ToUniversalTime() - $first).TotalDays
 Write-Log ("Run {0}, first run {1} UTC ({2:N1} days ago)." -f $runs, $first.ToString('yyyy-MM-dd HH:mm'), $ageDays)
 
 if ($ageDays -gt $GiveUpDays -or $runs -gt $GiveUpRuns) {
-    Write-Log "Give-up limit reached ($GiveUpDays days or $GiveUpRuns runs). The iCAM client was not detected with correct values in time."
+    Write-Log "Give-up limit reached ($GiveUpDays days or $GiveUpRuns runs). Not everything was fixed in time. See the earlier log lines for what is still missing."
     Remove-Self 'give-up limit reached'
     exit 0
 }
 
-# Version 3: re-try the install first if the client is missing.
-if ($InstallClient) {
-    if (Get-ClientMatch) {
-        Write-Log 'iCAM Workstation Control Client already installed. No install needed.'
-    } else {
-        Write-Log 'iCAM Workstation Control Client not detected. Trying the install again.'
-        Install-Client $runs
-    }
-} else {
-    Write-Log 'Install retry is off for this PC.'
+$allDone = $true
+
+# Look for the USB once per run (no waiting).
+$usb = $null
+if ($Pending.Count -gt 0) {
+    $usb = Find-UsbRoot 0
+    if ($usb) { Write-Log "USB Deepfreeze folder: $usb ($script:UsbRootMethod)" } else { Write-Log 'USB Deepfreeze folder not found in this run.' }
 }
 
-Set-Values
-$valuesOk = Test-Values
-$client   = Get-ClientMatch
+if ($Pending -contains 'Office') {
+    if ($usb) {
+        Install-Office -UsbRoot $usb
+    } else {
+        Write-Log 'Office retry skipped this run: the USB is not present.'
+    }
+    $r = $script:Results['Office']
+    if ((-not $r) -or (($r.Status -ne 'Success') -and ($r.Status -ne 'AlreadyInstalled'))) { $allDone = $false }
+}
 
-if ($client) { Write-Log "iCAM Workstation Control Client detected: $client" } else { Write-Log 'iCAM Workstation Control Client not detected yet.' }
-if ($valuesOk) { Write-Log 'Both values read back correctly in both registry views.' } else { Write-Log 'Values did not read back correctly.' }
+if ($Pending -contains 'ICam') {
+    Install-ICamWorkstation -UsbRoot $usb
+    $client = Get-ICamClientMatch
+    if ($client) { Write-Log "iCAM Workstation Control Client detected: $client" } else { Write-Log 'iCAM Workstation Control Client not detected yet.'; $allDone = $false }
+}
 
-if ($client -and $valuesOk) {
-    Remove-Self 'client detected and values correct'
+if ($Pending -contains 'PrintInCity') {
+    if ($usb) {
+        Install-PrintInCity -UsbRoot $usb
+    } else {
+        Write-Log 'Print In City retry skipped this run: the USB is not present (and it is not installed yet).'
+    }
+    $r = $script:Results['PrintInCity']
+    if ((-not $r) -or (($r.Status -ne 'Success') -and ($r.Status -ne 'AlreadyInstalled'))) { $allDone = $false }
+}
+
+if ($AdminHost) {
+    Set-ICamValues $AdminHost
+    if (Test-ICamValues $AdminHost) {
+        Write-Log 'Both values read back correctly in both registry views.'
+    } else {
+        Write-Log 'Values did not read back correctly.'
+        $allDone = $false
+    }
+}
+
+foreach ($k in @($script:Results.Keys)) {
+    if ($script:Results[$k].RebootNeeded) { Write-Log "Note: $k asked for a reboot. It takes effect at the next restart (this helper never restarts the PC)." }
+}
+
+if ($allDone) {
+    Remove-Self 'everything it was asked to fix is done'
 } else {
     Write-Log 'Will try again on the next run.'
 }
 exit 0
 '@
 
-    # ---- fill in the placeholders ----
-    $patternText = ($ICamUninstallPatterns | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ', '
+    # ---- the settings block and the functions ----
+    $settingLines = @()
+    foreach ($n in $HelperSettingNames) {
+        $settingLines += ('$' + $n + ' = ' + (ConvertTo-PsLiteral (Get-Variable -Name $n -ValueOnly -ErrorAction Stop)))
+    }
+    $nl = [Environment]::NewLine
+    $functionText = ''
+    foreach ($fn in $HelperFunctionNames) {
+        $sb = (Get-Command -Name $fn -CommandType Function -ErrorAction Stop).ScriptBlock
+        $functionText += ('function ' + $fn + ' {' + $sb.ToString() + '}' + $nl + $nl)
+    }
+    $pendingText = ($Pending | ForEach-Object { "'" + $_ + "'" }) -join ', '
+
+    # ---- fill in the placeholders (settings and functions last) ----
     $text = $template
-    $text = $text.Replace('%%ADMINHOST%%',  $AdminHost)
+    $text = $text.Replace('%%ADMINHOST%%',  ($AdminHost -replace "'", "''"))
     $text = $text.Replace('%%TASKNAME%%',   $RegFixTaskName)
-    $text = $text.Replace('%%PATTERNS%%',   $patternText)
+    $text = $text.Replace('%%PENDING%%',    $pendingText)
     $text = $text.Replace('%%GIVEUPDAYS%%', [string]$RegFixGiveUpDays)
     $text = $text.Replace('%%GIVEUPRUNS%%', [string]$RegFixGiveUpRuns)
-    $text = $text.Replace('%%LOGFILE%%',    $LogFile)
     $text = $text.Replace('%%COUNTER%%',    $RegFixCounter)
-    $text = $text.Replace('%%INSTALLCLIENT%%', $(if ($InstallForThisPc) { '$true' } else { '$false' }))
-    $text = $text.Replace('%%WORKDIR%%',     $ICamWorkDir)
-    $text = $text.Replace('%%WCURL%%',       $ICamWCUrl)
-    $text = $text.Replace('%%WCZIP%%',       $ICamWCZipName)
-    $text = $text.Replace('%%WCEXTRACT%%',   $ICamWCExtractName)
-    $text = $text.Replace('%%WCMSINAME%%',   $ICamWCMsiName)
-    $text = $text.Replace('%%WCMsiLog%%',    $ICamWCMsiLog)
-    $text = $text.Replace('%%DLATTEMPTS%%',  [string]$ICamDownloadAttempts)
-    $text = $text.Replace('%%DLPAUSE%%',     [string]$ICamDownloadPauseSeconds)
-    $text = $text.Replace('%%DLTIMEOUT%%',   [string]$ICamDownloadTimeoutSeconds)
-    $text = $text.Replace('%%BUSYRETRIES%%', [string]$ICamMsiBusyRetries)
-    $text = $text.Replace('%%BUSYPAUSE%%',   [string]$ICamMsiBusyPauseSeconds)
+    $text = $text.Replace('%%SETTINGS%%',   ($settingLines -join $nl))
+    $text = $text.Replace('%%FUNCTIONS%%',  $functionText)
+    return $text
+}
 
+# Writes the helper script and registers the task. Returns $true if the task was registered.
+function Register-ICamRegFix {
+    param([string]$AdminHost, [string[]]$Pending)
     try {
+        $text = New-RegFixHelperText -AdminHost $AdminHost -Pending $Pending
         if (-not (Test-Path -LiteralPath $RegFixDir)) { New-Item -Path $RegFixDir -ItemType Directory -Force | Out-Null }
         Set-Content -LiteralPath $RegFixScript -Value $text -Encoding ASCII -ErrorAction Stop
         # Fresh counter: first run = now, 0 runs so far.
         Set-Content -LiteralPath $RegFixCounter -Value @((Get-Date).ToUniversalTime().ToString('o'), 0) -Encoding ASCII -ErrorAction Stop
-        Write-Log "Wrote retry helper $RegFixScript"
+        Write-Log "Wrote retry helper $RegFixScript (pending: $($Pending -join ', '); registry: $([bool]$AdminHost))"
     } catch {
         Write-Log "ERROR writing retry helper: $($_.Exception.Message). Retry task NOT registered."
         return $false
@@ -741,7 +1309,7 @@ exit 0
         # Repeat every 15 minutes. The duration is one day longer than the give-up limit.
         $repeatParams = @{
             Once               = $true
-            At                 = (Get-Date).AddMinutes(2)
+            At                 = (Get-Date).AddMinutes($RegFixFirstRunDelayMinutes)
             RepetitionInterval = (New-TimeSpan -Minutes $RegFixIntervalMinutes)
             RepetitionDuration = (New-TimeSpan -Days ($RegFixGiveUpDays + 1))
         }
@@ -761,12 +1329,12 @@ exit 0
             Trigger     = @($atStart, $repeat)
             Principal   = $principal
             Settings    = $settings
-            Description = 'Re-tries the iCAM Workstation Control Client install if needed and re-applies the iCAM server registry values until the client is installed.'
+            Description = 'Re-tries missing post-imaging installs (iCAM; Office and Print In City when the USB is present) and re-applies the iCAM server registry values until they are done.'
             Force       = $true
             ErrorAction = 'Stop'
         }
         Register-ScheduledTask @registerParams | Out-Null
-        Write-Log "Registered scheduled task $RegFixTaskName (at startup and every $RegFixIntervalMinutes minutes) with Register-ScheduledTask."
+        Write-Log "Registered scheduled task $RegFixTaskName (at startup and every $RegFixIntervalMinutes minutes, first timed run in $RegFixFirstRunDelayMinutes minutes) with Register-ScheduledTask."
         return $true
     } catch {
         Write-Log "Register-ScheduledTask failed: $($_.Exception.Message). Trying schtasks.exe."
@@ -777,12 +1345,13 @@ exit 0
     # the main one repeating every 15 minutes, plus <name>-Startup for the startup run.
     # (The helper removes both.) The path must not contain spaces here.
     $tr = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ' + $RegFixScript
-    $null = & schtasks.exe /Create /TN $RegFixTaskName /TR $tr /SC MINUTE /MO $RegFixIntervalMinutes /RU SYSTEM /RL HIGHEST /F 2>&1
+    $startTime = (Get-Date).AddMinutes($RegFixFirstRunDelayMinutes).ToString('HH:mm')
+    $null = & schtasks.exe /Create /TN $RegFixTaskName /TR $tr /SC MINUTE /MO $RegFixIntervalMinutes /ST $startTime /RU SYSTEM /RL HIGHEST /F 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Log "ERROR: schtasks.exe could not create $RegFixTaskName (exit code $LASTEXITCODE). No retry task is in place."
         return $false
     }
-    Write-Log "Registered scheduled task $RegFixTaskName (every $RegFixIntervalMinutes minutes) with schtasks.exe."
+    Write-Log "Registered scheduled task $RegFixTaskName (every $RegFixIntervalMinutes minutes from $startTime) with schtasks.exe."
     $null = & schtasks.exe /Create /TN ($RegFixTaskName + '-Startup') /TR $tr /SC ONSTART /RU SYSTEM /RL HIGHEST /F 2>&1
     if ($LASTEXITCODE -eq 0) {
         Write-Log "Registered startup task $RegFixTaskName-Startup with schtasks.exe."
@@ -790,6 +1359,61 @@ exit 0
         Write-Log "Warning: could not create the startup task (exit code $LASTEXITCODE). The 15-minute task still covers it."
     }
     return $true
+}
+
+# ---------------------------------------------------------------------------
+# Final summary (log block + JSON) and exit
+# ---------------------------------------------------------------------------
+function Complete-Script {
+    $failed = @($script:Results.Keys | Where-Object { ($script:Results[$_].Status -eq 'Failed') -and ($_ -ne 'Rename') })
+    $code = 0
+    if ($ExitNonZeroOnComponentFailure -and ($failed.Count -gt 0)) { $code = 1 }
+    if ($script:RenameFailed) { $code = 1 }
+
+    Write-Log '===== Summary ====='
+    Write-Log "Computer: $OldName -> target name: $NewName   Serial: $Serial   Role: $Role   Script version: $ScriptVersion"
+    $usbText = '(none)'
+    if ($UsbRoot) { $usbText = "$UsbRoot ($($script:UsbRootMethod))" }
+    Write-Log "Imaging USB folder: $usbText"
+    foreach ($k in $script:Results.Keys) {
+        $r = $script:Results[$k]
+        $codeText = ''
+        if ($null -ne $r.ExitCode) { $codeText = " exit code $($r.ExitCode)" }
+        $rb = ''
+        if ($r.RebootNeeded) { $rb = ' [reboot needed]' }
+        Write-Log ("  {0,-12} {1,-16}{2}{3}  {4}" -f $k, $r.Status, $codeText, $rb, $r.Detail)
+    }
+    Write-Log "Restart: $RestartOutcome"
+    Write-Log "Retry task: $RetryOutcome"
+    Write-Log "Exit code: $code"
+    Write-Log "Logs: $LogDir (main log, per-component logs, Office-ODT, Office-OSPP, iCAM MSI log, summary JSON). Legacy copy of the main log: $LegacyLogFile"
+
+    try {
+        $summary = [ordered]@{
+            scriptVersion      = $ScriptVersion
+            computerNameBefore = $OldName
+            targetName         = $NewName
+            serial             = $Serial
+            role               = $Role
+            location           = $Location
+            startedUtc         = $StartedUtc.ToString('o')
+            finishedUtc        = (Get-Date).ToUniversalTime().ToString('o')
+            usbRoot            = $UsbRoot
+            usbRootMethod      = $script:UsbRootMethod
+            components         = $script:Results
+            restart            = $RestartOutcome
+            retryTask          = $RetryOutcome
+            exitCode           = $code
+            logDir             = $LogDir
+        }
+        $json = $summary | ConvertTo-Json -Depth 6
+        [System.IO.File]::WriteAllText($SummaryJson, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Log "Summary JSON written to $SummaryJson"
+    } catch {
+        Write-Log "ERROR writing the summary JSON: $($_.Exception.Message)"
+    }
+    Write-Log '===== Script finished ====='
+    exit $code
 }
 
 # ---------------------------------------------------------------------------
@@ -978,7 +1602,39 @@ TBC,LBE-WV-L295-028,SKIP,Edmonton Library - First Floor
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-Write-Log '===== Script started (v3) ====='
+$StartedUtc      = (Get-Date).ToUniversalTime()
+$OldName         = $env:COMPUTERNAME
+$NewName         = ''
+$Serial          = ''
+$Role            = '(not in table)'
+$Location        = ''
+$UsbRoot         = ''
+$RestartOutcome  = 'Not needed'
+$RetryOutcome    = 'Not needed'
+$script:RenameFailed = $false
+
+foreach ($d in @($LogDir, $WorkRoot)) {
+    if (-not (Test-Path -LiteralPath $d)) { try { New-Item -Path $d -ItemType Directory -Force | Out-Null } catch { } }
+}
+
+# Serial number and role are looked up first so that the log header can show them.
+$SerialError = ''
+try {
+    $Serial = (Get-CimInstance -ClassName Win32_BIOS -ErrorAction Stop).SerialNumber
+    if ($Serial) { $Serial = $Serial.Trim() }
+} catch {
+    $SerialError = $_.Exception.Message
+}
+$Device = $DeviceTable | Where-Object { $_.Serial -eq $Serial } | Select-Object -First 1
+if ($Device) { $Role = $Device.Role; $Location = $Device.Location }
+
+Write-Log '===== Script started (v4) ====='
+$osText = ''
+try { $osText = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).Caption } catch { }
+Write-Log "Header: computer=$OldName serial=$Serial role=$Role script version=$ScriptVersion"
+Write-Log "Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)   PowerShell: $($PSVersionTable.PSVersion)   OS: $osText"
+Write-Log "Logs: $LogFile (also copied line by line to $LegacyLogFile)"
+if ($SerialError) { Write-Log "ERROR reading the BIOS serial number: $SerialError" }
 
 if ($RestartMode -ne 'Script' -and $RestartMode -ne 'None') {
     Write-Log "Unknown RestartMode '$RestartMode'. Using 'Script'."
@@ -986,127 +1642,202 @@ if ($RestartMode -ne 'Script' -and $RestartMode -ne 'None') {
 }
 Write-Log "Restart mode: $RestartMode"
 
-# 1. Serial number
-$Serial = (Get-CimInstance -ClassName Win32_BIOS).SerialNumber
-if ($Serial) { $Serial = $Serial.Trim() }
+# 1. Serial number and role
+Write-Log '--- Step 1: preflight ---'
 Write-Log "BIOS serial number: $Serial"
-
-$Device = $DeviceTable | Where-Object { $_.Serial -eq $Serial } | Select-Object -First 1
 if (-not $Device) {
     Write-Log "Serial $Serial is not in the table. No changes made. No restart."
-    exit 0
+    Complete-Script
 }
 if ($Device.Role -eq 'SKIP' -or $Device.Name -eq 'TBC') {
     Write-Log "Serial $Serial has no computer name yet (TBC). No changes made. No restart."
-    exit 0
+    Complete-Script
 }
 
 $NewName = $Device.Name.Trim()
 Write-Log "Matched: Name=$NewName Role=$($Device.Role) Location=$($Device.Location)"
 
-# 2. iCAM Workstation Control Client install (version 3) - no restart happens in this step
-$InstallRebootNeeded = $false
-$InstallFailed       = $false
-$InstallForThisPc    = $false
-if (($ICamInstallRoles -contains $Device.Role) -and $InstallICamWorkstation) {
-    $InstallForThisPc = $true
-    Write-Log "Role is $($Device.Role): checking the iCAM Workstation Control Client install."
-    $InstallResult = Install-ICamWorkstation $ICamWCMsiLog
-    Write-Log "iCAM Workstation Control Client install result: $($InstallResult.Status)"
-    if ($InstallResult.RebootNeeded) { $InstallRebootNeeded = $true }
-    if ($InstallResult.Status -eq 'Failed') {
-        $InstallFailed = $true
-        Write-Log 'The install failed. Carrying on with the registry settings and the rename; the retry task will try the install again.'
+# Which components apply to this PC
+$Plan = [ordered]@{}
+$Plan['Office']      = @{ Switch = $InstallOffice;          Roles = $OfficeInstallRoles }
+$Plan['ICam']        = @{ Switch = $InstallICamWorkstation; Roles = $ICamInstallRoles }
+$Plan['PrintInCity'] = @{ Switch = $InstallPrintInCity;     Roles = $PicInstallRoles }
+$Apply = @{}
+foreach ($k in $Plan.Keys) {
+    $Apply[$k] = $false
+    if (-not $Plan[$k].Switch) {
+        Add-ComponentResult -Name $k -Status 'Skipped' -Detail 'Switched off in the settings.'
+    } elseif ($Plan[$k].Roles -notcontains $Role) {
+        Add-ComponentResult -Name $k -Status 'Skipped' -Detail "Role $Role is not in this component's role list ($($Plan[$k].Roles -join ', '))."
+    } else {
+        $Apply[$k] = $true
     }
-} else {
-    Write-Log "Role is $($Device.Role): iCAM Workstation Control Client not installed by this script."
 }
+$AnyComponent = $Apply['Office'] -or $Apply['ICam'] -or $Apply['PrintInCity']
 
-# 3. iCAM registry settings (library customer PCs only) - no restart happens in this step
+# USB detection. Office and Print In City need it, so wait a little for it; iCAM can use the internet.
+if ($AnyComponent) {
+    $waitSec = 0
+    if ($Apply['Office'] -or $Apply['PrintInCity']) { $waitSec = $UsbWaitSeconds }
+    $found = Find-UsbRoot $waitSec
+    if ($found) {
+        $UsbRoot = $found
+        Write-Log "Installer root used: $UsbRoot (found by: $($script:UsbRootMethod))"
+        foreach ($s in $UsbExpectedSubfolders) {
+            $present = Test-Path -LiteralPath ($UsbRoot + '\' + $s) -PathType Container
+            Write-Log "  $UsbRoot\$s present: $present"
+        }
+    } else {
+        Write-Log 'WARNING: no Deepfreeze folder was found on any drive. Office and Print In City cannot be installed now; iCAM will use the internet download.'
+    }
+}
+$freeGB = Get-FreeSpaceGB $env:SystemDrive
+Write-Log "Free space on $($env:SystemDrive): $freeGB GB"
+if ($AnyComponent) { $null = Wait-ForMsiIdle 'preflight' }
+
+# 2. Office
+Write-Log '--- Step 2: Office ---'
+if ($Apply['Office']) { Install-Office -UsbRoot $UsbRoot }
+# 3. iCAM Workstation Control Client
+Write-Log '--- Step 3: iCAM Workstation Control Client ---'
+if ($Apply['ICam']) { Install-ICamWorkstation -UsbRoot $UsbRoot }
+# 4. Print In City
+Write-Log '--- Step 4: Print In City ---'
+if ($Apply['PrintInCity']) { Install-PrintInCity -UsbRoot $UsbRoot }
+
+# 5. iCAM registry settings (CLIENT PCs only) - no restart happens in this step
+Write-Log '--- Step 5: iCAM registry values ---'
+$AdminHost = ''
+$ValuesOk  = $true
 if ($Device.Role -eq 'CLIENT') {
+    $script:CurrentLog = $LogDir + '\iCAM.log'
     if ($NewName -match '^(LBE-WV-L\d{3})-') {
         $AdminHost = "$($Matches[1])-201"
         Write-Log "Site admin PC: $AdminHost"
-
         Set-ICamValues $AdminHost
-        $ValuesOk    = Test-ICamValues $AdminHost
-        $ClientMatch = Get-ICamClientMatch
-
-        if ($ClientMatch) { Write-Log "iCAM Workstation Control Client looks installed: $ClientMatch" }
-        else { Write-Log 'iCAM Workstation Control Client was NOT detected in the uninstall lists.' }
-        if ($ValuesOk) { Write-Log 'Both registry values read back correctly in both registry views.' }
-        else { Write-Log 'Registry values did NOT read back correctly.' }
-
-        # 4. Schedule the retry if the client is missing, the install failed, or the values
-        #    are not right. The retry task re-tries the install if the client is missing.
-        if ((-not $ClientMatch) -or (-not $ValuesOk) -or $InstallFailed) {
-            Write-Log "Scheduling the retry task $RegFixTaskName so the install is re-tried (if needed) and the values are re-applied later."
-            if (Register-ICamRegFix $AdminHost) {
-                Write-Log 'Retry task is in place. It removes itself once the client is detected and the values are correct.'
-            } else {
-                Write-Log 'WARNING: the retry task could not be set up. The iCAM values may need applying by hand.'
-            }
+        $ValuesOk = Test-ICamValues $AdminHost
+        if ($ValuesOk) {
+            Write-Log 'Both registry values read back correctly in both registry views.'
+            Add-ComponentResult -Name 'Registry' -Status 'Success' -Detail "ServerAddress and Server IP = $AdminHost in both registry views."
         } else {
-            Write-Log 'iCAM Workstation Control Client detected and values correct. No retry task needed.'
+            Write-Log 'Registry values did NOT read back correctly.'
+            Add-ComponentResult -Name 'Registry' -Status 'Failed' -Detail 'The registry values did not read back correctly.'
         }
     } else {
-        Write-Log "Could not work out the site code from $NewName. Registry not changed."
+        $ValuesOk = $false
+        Add-ComponentResult -Name 'Registry' -Status 'Failed' -Detail "Could not work out the site code from $NewName. Registry not changed."
     }
+    $script:CurrentLog = $null
 } else {
-    Write-Log "Role is $($Device.Role): iCAM registry settings not applied, no retry task."
+    Add-ComponentResult -Name 'Registry' -Status 'Skipped' -Detail "Role is $($Device.Role): iCAM registry settings are for CLIENT PCs only."
 }
 
-# 5. Rename
+# 6. Verification (read-only)
+Write-Log '--- Step 6: verification ---'
+$ClientMatch = $null
+if ($Apply['ICam']) {
+    $ClientMatch = Get-ICamClientMatch
+    if ($ClientMatch) { Write-Log "iCAM Workstation Control Client looks installed: $ClientMatch" }
+    else { Write-Log 'iCAM Workstation Control Client was NOT detected in the uninstall lists.' }
+}
+if ($Apply['Office']) {
+    $c2r = Get-OfficeC2RInfo
+    if ($c2r) { Write-Log "Office ClickToRun: ProductReleaseIds=$($c2r.ProductReleaseIds) Version=$($c2r.VersionToReport)" }
+    else { Write-Log 'Office ClickToRun configuration not found.' }
+}
+if ($Apply['PrintInCity']) {
+    $pic = Get-PicMatch
+    if ($pic) { Write-Log "Print In City installed: $pic" } else { Write-Log 'Print In City was NOT found in the uninstall lists.' }
+}
+
+# 7. Retry task: anything failed or missing (the retry only fixes what is listed here)
+Write-Log '--- Step 7: retry task ---'
+$Pending = @()
+if ($Apply['Office'] -and ($script:Results['Office'].Status -eq 'Failed')) { $Pending += 'Office' }
+if ($Apply['ICam'] -and (-not $ClientMatch)) { $Pending += 'ICam' }
+if ($Apply['PrintInCity'] -and ($script:Results['PrintInCity'].Status -eq 'Failed')) { $Pending += 'PrintInCity' }
+$NeedRegistryRetry = ($AdminHost -ne '') -and (-not $ValuesOk)
+if (($Pending.Count -gt 0) -or $NeedRegistryRetry) {
+    $retryHost = ''
+    if ($AdminHost) { $retryHost = $AdminHost }
+    Write-Log "Scheduling the retry task $RegFixTaskName. Still to fix: $($Pending -join ', ')$(if ($NeedRegistryRetry) { ' + registry values' })."
+    if (Register-ICamRegFix $retryHost $Pending) {
+        $RetryOutcome = "Registered ($RegFixTaskName). Pending: $($Pending -join ', ')$(if ($NeedRegistryRetry) { ' + registry' })"
+        Write-Log 'Retry task is in place. It removes itself once everything it was asked to fix is done. Office and Print In City are only retried when the USB is in.'
+    } else {
+        $RetryOutcome = 'FAILED to register'
+        Write-Log 'WARNING: the retry task could not be set up. The missing items may need installing by hand.'
+    }
+} else {
+    Write-Log 'Nothing is missing. No retry task needed.'
+}
+
+# 8. Rename
+Write-Log '--- Step 8: rename ---'
 $RenameDone = $false
 if ($env:COMPUTERNAME -ieq $NewName) {
     Write-Log "Computer is already named $NewName. No rename needed."
+    Add-ComponentResult -Name 'Rename' -Status 'Skipped' -Detail "Already named $NewName."
 } else {
     try {
         Rename-Computer -NewName $NewName -Force -ErrorAction Stop
         $RenameDone = $true
         Write-Log "Renamed $env:COMPUTERNAME to $NewName. A restart is needed for the new name to take effect."
+        Add-ComponentResult -Name 'Rename' -Status 'Success' -Detail "$OldName -> $NewName (restart needed)." -RebootNeeded $true
     } catch {
+        $script:RenameFailed = $true
         Write-Log "ERROR renaming computer: $($_.Exception.Message). No restart."
-        if ($InstallRebootNeeded) { Write-Log 'Note: the iCAM install asked for a reboot. That happens at the next restart.' }
-        exit 1
+        Add-ComponentResult -Name 'Rename' -Status 'Failed' -Detail $_.Exception.Message
     }
 }
 
-# 6. Restart - the very last step, once, if the rename actually happened OR the iCAM
-#    install reported that a reboot is needed (MSI exit code 1641 or 3010)
+# 9. Restart - the very last step, once, if the rename actually happened OR any installer
+#    reported that a reboot is needed (exit code 1641 or 3010)
+Write-Log '--- Step 9: restart ---'
 $RestartReasons = @()
 if ($RenameDone) { $RestartReasons += 'the computer was renamed' }
-if ($InstallRebootNeeded) { $RestartReasons += 'the iCAM Workstation Control Client install asked for a reboot' }
+foreach ($k in @('Office', 'ICam', 'PrintInCity')) {
+    if ($script:Results.Contains($k) -and $script:Results[$k].RebootNeeded) { $RestartReasons += "$k asked for a reboot" }
+}
+
+if ($script:RenameFailed) {
+    $RestartOutcome = 'No restart: the rename failed.'
+    if ($RestartReasons.Count -gt 0) { Write-Log "Note: a reboot is needed ($($RestartReasons -join '; ')). It happens at the next restart." }
+    Write-Log $RestartOutcome
+    Complete-Script
+}
 if ($RestartReasons.Count -eq 0) {
-    Write-Log 'Nothing changed the computer name and the iCAM install did not ask for a reboot, so no restart is needed.'
-    Write-Log '===== Script finished ====='
-    exit 0
+    $RestartOutcome = 'Not needed: the name already matched and no installer asked for a reboot.'
+    Write-Log "Nothing changed the computer name and no installer asked for a reboot, so no restart is needed."
+    Complete-Script
 }
 
 if ($RestartMode -eq 'None') {
+    $RestartOutcome = "Needed ($($RestartReasons -join '; ')) but RestartMode is 'None'."
     Write-Log "RestartMode is 'None'. Not restarting. A restart is still needed ($($RestartReasons -join '; ')); leave it to Deep Freeze Cloud or an administrator."
-    Write-Log '===== Script finished ====='
-    exit 0
+    Complete-Script
 }
 
 Write-Log "Checking that no installers or other restarts are in progress (up to $RestartWaitMaxSeconds seconds)."
 $Quiet = Wait-ForQuietSystem
 if ((-not $Quiet) -and (-not $RestartIfStillBusy)) {
+    $RestartOutcome = "Needed ($($RestartReasons -join '; ')) but not done: the system is still busy."
     Write-Log "Not restarting because the system is still busy. A restart is still needed ($($RestartReasons -join '; ')); leave it to Deep Freeze Cloud or an administrator."
-    Write-Log '===== Script finished ====='
-    exit 0
+    Complete-Script
 }
 if (-not $Quiet) { Write-Log 'RestartIfStillBusy is on, so restarting anyway.' }
 
 Write-Log "Restart needed because: $($RestartReasons -join '; ')."
-$ShutdownOutput = & shutdown.exe /r /t $RestartDelaySeconds /c "Post-imaging: applying new computer name / iCAM install" 2>&1
+$ShutdownOutput = & shutdown.exe /r /t $RestartDelaySeconds /c "Post-imaging: applying new computer name / installs" 2>&1
 $ShutdownCode = $LASTEXITCODE
 if ($ShutdownCode -eq 0) {
+    $RestartOutcome = "Scheduled in $RestartDelaySeconds seconds ($($RestartReasons -join '; '))."
     Write-Log "Restart scheduled in $RestartDelaySeconds seconds."
 } elseif ($ShutdownCode -eq 1190) {
+    $RestartOutcome = 'Already scheduled by something else (shutdown.exe error 1190); no second restart scheduled.'
     Write-Log 'A restart or shutdown was already scheduled by something else (shutdown.exe error 1190). Not scheduling a second one.'
 } else {
+    $RestartOutcome = "shutdown.exe returned error $ShutdownCode; no restart was scheduled and one is still needed."
     Write-Log "shutdown.exe returned error $ShutdownCode ($ShutdownOutput). No restart was scheduled; a restart is still needed."
 }
-Write-Log '===== Script finished ====='
-exit 0
+Complete-Script
